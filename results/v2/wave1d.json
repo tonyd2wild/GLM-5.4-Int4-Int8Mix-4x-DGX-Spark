@@ -1,0 +1,67 @@
+{
+  "tag": "wave1d_roce_hyb_mtp2",
+  "c1": {
+    "c1_prose_256": {
+      "prompt_toks": 36,
+      "comp_toks": 256,
+      "ttft_s": 0.408,
+      "e2e_s": 11.381,
+      "dec_toks_s": 23.24,
+      "e2e_toks_s": 22.494,
+      "spec": {
+        "drafts": 109,
+        "tok_per_step": 2.339,
+        "pos_acc": {}
+      }
+    },
+    "c1_prose_512": {
+      "prompt_toks": 44,
+      "comp_toks": 512,
+      "ttft_s": 0.474,
+      "e2e_s": 22.619,
+      "dec_toks_s": 23.076,
+      "e2e_toks_s": 22.636,
+      "spec": {
+        "drafts": 219,
+        "tok_per_step": 2.338,
+        "pos_acc": {}
+      }
+    },
+    "c1_code_512": {
+      "prompt_toks": 40,
+      "comp_toks": 512,
+      "ttft_s": 0.433,
+      "e2e_s": 21.713,
+      "dec_toks_s": 24.013,
+      "e2e_toks_s": 23.58,
+      "spec": {
+        "drafts": 207,
+        "tok_per_step": 2.469,
+        "pos_acc": {}
+      }
+    }
+  },
+  "c4": {
+    "wall_s": 22.557,
+    "total_toks": 1024,
+    "avg_ttft_s": 0.607,
+    "avg_per_req_dec": 11.81,
+    "agg_dec_toks_s": 46.47,
+    "agg_e2e_toks_s": 45.4,
+    "spec": {
+      "drafts": 427,
+      "tok_per_step": 2.398,
+      "pos_acc": {}
+    }
+  },
+  "needles": {
+    "16000": {
+      "hit": true,
+      "prompt_toks": 14316,
+      "ttft_s": 25.06,
+      "prefill_tps": 571.2,
+      "e2e_s": 29.75,
+      "ans": "SPARK-16000-5012-OMEGA"
+    }
+  }
+}

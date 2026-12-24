@@ -818,8 +818,9 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
         self._sm_count = num_compute_units(torch.accelerator.current_device_index())
         # The SM90 sparse decode kernel asserts `topk_length == nullptr` for the
         # V3.2 cache layout ("V3.2 does not support dynamic topk length").
-        self.fp8_supports_topk_length = current_platform.is_device_capability_family(
-            100
+        self.fp8_supports_topk_length = (
+            current_platform.is_device_capability_family(100)
+            or current_platform.is_device_capability_family(120)
         )
 
         # The kernels read queries as wide as the cache rows. A NoPE model on
@@ -1387,9 +1388,9 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
             # convert to local slots. Without compaction the fp8 kernel masks
             # the scattered -1s natively. req_id is sliced to topk_indices rows
             # (the converter grids from req_id).
-            use_topk_length = (
-                self.fp8_supports_topk_length
-                and topk_indices.shape[0] >= MIN_TOKENS_FOR_DCP_TOPK_LENGTH
+            use_topk_length = self.fp8_supports_topk_length and (
+                current_platform.is_device_capability_family(120)
+                or topk_indices.shape[0] >= MIN_TOKENS_FOR_DCP_TOPK_LENGTH
             )
             converted = triton_filter_and_convert_dcp_index(
                 req_id_per_token,
@@ -1406,9 +1407,13 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
             )
             if use_topk_length:
                 topk_indices, valid_counts = converted
-                # The mixed batch packs every token into batch 0, so one length
-                # covers all rows. It stays on device: no host sync.
-                topk_length = valid_counts.max().to(torch.int32).view(1)
+                if current_platform.is_device_capability_family(120):
+                    # Pass exact per-row valid counts directly to SM12x kernel.
+                    topk_length = valid_counts.to(torch.int32).contiguous()
+                else:
+                    # The mixed batch packs every token into batch 0, so one length
+                    # covers all rows. It stays on device: no host sync.
+                    topk_length = valid_counts.max().to(torch.int32).view(1)
             else:
                 topk_indices = converted
         else:
@@ -1481,7 +1486,8 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
         lse = _lse.transpose(0, 1)
         # Rows where this rank owns none of the selected tokens have undefined
         # out/lse; (0, -inf) drops this rank from their cross-rank LSE merge.
-        neutralize_dcp_empty_rows_(out, lse, topk_indices)
+        if not current_platform.is_device_capability_family(120):
+            neutralize_dcp_empty_rows_(out, lse, topk_indices)
         # The head-padding slice above can leave `out` non-contiguous, and the
         # DCP combines (reduce_scatter, direct A2A) need packed heads.
         return out.contiguous(), lse

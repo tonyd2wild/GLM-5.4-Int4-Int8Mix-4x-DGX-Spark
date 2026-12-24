@@ -1,0 +1,10 @@
+Roce1ShotAllReduce initialized across 4 Sparks!
+/usr/local/lib/python3.14/dist-packages/torch/distributed/c10d_logger.py:83: UserWarning: barrier(): using the device under current context. You can specify `device_id` in `init_process_group` to mute this warning.
+  return func(*args, **kwargs)
+[ROCE_1SHOT]  1x6144 (  12.0 KiB) | max_err eager=0.0156 cg=0.0156 | eager=  17.5 us | cg/AR=  13.4 us
+[ROCE_1SHOT]  4x6144 (  48.0 KiB) | max_err eager=0.0156 cg=0.0156 | eager=  31.8 us | cg/AR=  28.8 us
+[ROCE_1SHOT]  5x6144 (  60.0 KiB) | max_err eager=0.0156 cg=0.0156 | eager=  36.1 us | cg/AR=  34.1 us
+[ROCE_1SHOT]  6x6144 (  72.0 KiB) | max_err eager=0.0156 cg=0.0156 | eager=  40.1 us | cg/AR=  37.6 us
+[ROCE_1SHOT] 16x6144 ( 192.0 KiB) | max_err eager=0.0156 cg=0.0156 | eager=  81.1 us | cg/AR=  78.8 us
+[ROCE_1SHOT] 20x6144 ( 240.0 KiB) | max_err eager=0.0156 cg=0.0156 | eager=  97.4 us | cg/AR=  94.4 us
+[ROCE_1SHOT] 32x6144 ( 384.0 KiB) | max_err eager=0.0156 cg=0.0156 | eager= 142.6 us | cg/AR= 140.2 us

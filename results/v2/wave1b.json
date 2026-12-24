@@ -1,0 +1,121 @@
+{
+  "tag": "wave1b_roce_hyb_mtp5",
+  "sanity": {
+    "passed": 10,
+    "total": 10,
+    "details": {
+      "math_17x23": {
+        "ok": true,
+        "ans": "391"
+      },
+      "capital_jp": {
+        "ok": true,
+        "ans": "Tokyo"
+      },
+      "chem_water": {
+        "ok": true,
+        "ans": "**Chemical formula:** H\u2082O\n\n**Molar mass:** ~18.02 g/mol (2 \u00d7"
+      },
+      "json_out": {
+        "ok": true,
+        "ans": "{\"a\": 1, \"b\": 2}"
+      },
+      "sort_nums": {
+        "ok": true,
+        "ans": "1, 2, 5, 7, 9"
+      },
+      "py_rev": {
+        "ok": true,
+        "ans": "```python\nreverse = lambda s: s[::-1]\n```\n\nExample usage:\n\n`"
+      },
+      "logic": {
+        "ok": true,
+        "ans": "**Yes.**\n\nThis is a valid syllogism: if all bloops are razzi"
+      },
+      "primes": {
+        "ok": true,
+        "ans": "2, 3, 5, 7, 11"
+      },
+      "planet": {
+        "ok": true,
+        "ans": "Mars"
+      },
+      "hex": {
+        "ok": true,
+        "ans": "FF"
+      }
+    }
+  },
+  "c1": {
+    "c1_prose_256": {
+      "prompt_toks": 36,
+      "comp_toks": 256,
+      "ttft_s": 0.466,
+      "e2e_s": 13.986,
+      "dec_toks_s": 18.861,
+      "e2e_toks_s": 18.304,
+      "spec": {
+        "drafts": 96,
+        "tok_per_step": 2.677,
+        "pos_acc": {}
+      }
+    },
+    "c1_prose_512": {
+      "prompt_toks": 44,
+      "comp_toks": 512,
+      "ttft_s": 0.547,
+      "e2e_s": 23.986,
+      "dec_toks_s": 21.801,
+      "e2e_toks_s": 21.346,
+      "spec": {
+        "drafts": 167,
+        "tok_per_step": 3.078,
+        "pos_acc": {}
+      }
+    },
+    "c1_code_512": {
+      "prompt_toks": 40,
+      "comp_toks": 512,
+      "ttft_s": 0.419,
+      "e2e_s": 22.724,
+      "dec_toks_s": 22.91,
+      "e2e_toks_s": 22.531,
+      "spec": {
+        "drafts": 154,
+        "tok_per_step": 3.318,
+        "pos_acc": {}
+      }
+    }
+  },
+  "c4": {
+    "wall_s": 27.753,
+    "total_toks": 1024,
+    "avg_ttft_s": 0.636,
+    "avg_per_req_dec": 9.94,
+    "agg_dec_toks_s": 37.61,
+    "agg_e2e_toks_s": 36.9,
+    "spec": {
+      "drafts": 352,
+      "tok_per_step": 2.909,
+      "pos_acc": {}
+    }
+  },
+  "needles": {
+    "16000": {
+      "hit": true,
+      "prompt_toks": 14316,
+      "ttft_s": 23.48,
+      "prefill_tps": 609.7,
+      "e2e_s": 28.37,
+      "ans": "SPARK-16000-5012-OMEGA"
+    },
+    "60000": {
+      "hit": true,
+      "prompt_toks": 53797,
+      "ttft_s": 88.05,
+      "prefill_tps": 611.0,
+      "e2e_s": 91.9,
+      "ans": "SPARK-60000-7046-OMEGA"
+    }
+  }
+}

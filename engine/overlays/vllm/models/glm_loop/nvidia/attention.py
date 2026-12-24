@@ -2140,21 +2140,25 @@ class GlmLoopLaterCycleAttention(GlmLoopAttention):
                 q, source_kv_cache, topk, source_metadata, heads
             )
         assert prefix_lse is not None
-        window_out, window_lse = impl.forward_sparse_bank(
-            self.loop_window_bank,
-            q,
-            kv_cache,
-            window_indices,
-            attn_metadata,
-            via_index_group=False,
-        )
-        merged_out, merged_lse = self._merge_rank0_window(
-            impl.dcp_rank,
-            prefix_out[:num_actual, :heads],
-            prefix_lse[:num_actual, :heads],
-            window_out[:num_actual, :heads],
-            window_lse[:num_actual, :heads],
-        )
+        if impl.dcp_rank == 0:
+            window_out, window_lse = impl.forward_sparse_bank(
+                self.loop_window_bank,
+                q,
+                kv_cache,
+                window_indices,
+                attn_metadata,
+                via_index_group=False,
+            )
+            merged_out, merged_lse = self._merge_rank0_window(
+                0,
+                prefix_out[:num_actual, :heads],
+                prefix_lse[:num_actual, :heads],
+                window_out[:num_actual, :heads],
+                window_lse[:num_actual, :heads],
+            )
+        else:
+            merged_out = prefix_out[:num_actual, :heads].contiguous()
+            merged_lse = prefix_lse[:num_actual, :heads].contiguous()
         return self.dcp_manager.combine(
             merged_out, merged_lse, seq_lens=None, query_start_loc=None
         )

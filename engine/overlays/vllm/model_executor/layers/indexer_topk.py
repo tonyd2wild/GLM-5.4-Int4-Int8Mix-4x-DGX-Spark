@@ -561,7 +561,8 @@ class SparseIndexerTopk(torch.nn.Module):
             logits.stride(1),
             topk_tokens,
         )
-        _canonicalize_topk_rows(logits, row_starts, row_ends, topk_indices, topk_tokens)
+        if envs.VLLM_BATCH_INVARIANT:
+            _canonicalize_topk_rows(logits, row_starts, row_ends, topk_indices, topk_tokens)
 
     def _cooperative_constraints(
         self, logits: torch.Tensor, topk_tokens: int, num_rows: int

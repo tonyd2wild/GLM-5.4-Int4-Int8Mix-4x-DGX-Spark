@@ -1,10 +1,33 @@
 # GLM-5.4 Int4-Int8Mix on 4× NVIDIA DGX Spark (`sm_121` / GB10)
 
-> **v1 working checkpoint release** — verified end-to-end on **4× NVIDIA DGX Spark** (128 GB unified memory each, `sm_121` / GB10) with **TP4 over RoCE**, **FP8 KV cache (`fp8_ds_mla`)**, **CUDA graphs**, **MTP speculative decoding (`k=1` to `k=4`)**, and up to **262,144-token context** (with optional **DCP4**).
+> **v2 Milestone Update (2026-12-24 overnight campaign, in progress)** — added custom **1-shot RoCE RDMA Verbs all-reduce (`ROCE_1SHOT`)**, **hybrid SM120 sparse MLA** (optimized Triton v2 decode + native FlashInfer `SparseMLASm120Wrapper` CUDA prefill/`c=4`/DCP), **`--async-scheduling`**, **indexer canonicalize skip**, **trimmed CUDA graphs (`0.58–0.84 GiB`)**, and **`prompt_logprob` chunk 128**.
+> - **`c=1` decode:** `18.71` → **`25.34 tok/s`** (**+35.4%**) at `MTP=3` (`23.24` / `24.01` at `MTP=2`)
+> - **`c=4` agg decode:** `33.07` → **`46.47 tok/s`** (**+40.5%**) at `MTP=2` (`45.84` at `MTP=3`)
+> - **Cold prefill:** `~359` → **`659.2 tok/s`** (**1.84×**)
+> - **FP8 KV pool (`DCP=1`):** `137,950` → **`140,816` tokens** (`0.00 GiB` swap growth, `10/10` sanity, needles `16K/60K/100K` PASS)
+> - **Next running now:** Native SM121 **`nvfp4_ds_mla`** (`352 B/tok`, **1.86× more KV/GiB** → target ~270K at `DCP=1`, ~520K at `DCP=2`, ~1M at `DCP=4`)!
 >
 > **Weights:** [`Tech2wild/GLM-5.4-Int4-Int8Mix`](https://huggingface.co/Tech2wild/GLM-5.4-Int4-Int8Mix) (`406.7 GB`, 282 shards, 177,920 tensors, Int4 g128 experts + Int8 g128 linears/MTP + BF16 dense layer 0 / vision / router / indexer / gates / `lm_head`).
 
-This repository layers **7 read-only bind-mounted overlay files** over the stock `vllm/vllm-openai:glm54` arm64 image. **Nothing inside the Docker image is modified.**
+This repository layers **read-only bind-mounted overlay files** over the stock `vllm/vllm-openai:glm54` arm64 image (plus `libroce_1shot_verbs.so` compiled inside the container). **Nothing inside the Docker image is modified.**
+
+### v2 Milestone #1 Results (FP8 KV `fp8_ds_mla`, `ROCE_1SHOT` + Hybrid SM120 + `--async-scheduling`)
+
+| Config | Backend | `c=1` prose 256 | `c=1` prose 512 | `c=1` code 512 | `c=4` agg decode | Cold Prefill | CUDA Graphs | Sanity / Needles |
+|---|---|---:|---:|---:|---:|---:|---:|---|
+| **v1 baseline (`MTP=4`, NCCL, Triton v1)** | Marlin | 18.53 | 18.71 | — *(22.1 fib)* | 33.07 | ~359 tok/s | 1.23 GiB | 10/10, 60K PASS |
+| **v2 Wave 1B (`MTP=5`)** | Marlin | 18.86 | 21.80 | 22.91 | 37.61 | 609.7–611.0 | 0.71 GiB | 10/10, 16K/60K PASS |
+| **v2 Wave 1A (`MTP=4`)** | Marlin | 20.53 | 22.45 | 22.59 | 39.69 | 613.6–652.0 | 0.84 GiB | 10/10, **16K/60K/100K PASS** |
+| **v2 Wave 1C (`MTP=3`)** | Marlin | 21.98 | **25.34** | 23.59 | 45.84 | **659.2** | **0.60 GiB** | 10/10, 16K PASS |
+| **v2 Wave 1D (`MTP=2`)** | Marlin | **23.24** | 23.08 | **24.01** | **46.47** | 571.2 | **0.58 GiB** | 16K PASS |
+| *v2 Wave 2A (`MTP=3`, ablation)* | *Humming* | *19.53* | *20.41* | *23.24* | *41.62* | *647.0* | *0.42 GiB* | *10/10, 16K PASS (dropped)* |
+
+**1-Shot RoCE RDMA Verbs All-Reduce (`engine/roce_1shot/`, BF16, 4× DGX Spark over `rocep1s0f0`, GID 3):**
+- `1×6144` (12 KiB): **13.4 µs** CG (`17.5 µs` eager) — **~9.0× vs NCCL**
+- `4×6144` (48 KiB): **28.8 µs** CG — **~5.3× vs NCCL**
+- `5×6144` (60 KiB): **34.1 µs** CG — **~4.7× vs NCCL**
+- `6×6144` (72 KiB): **37.6 µs** CG — `16×6144`: **78.8 µs**, `20×6144`: **94.4 µs**, `32×6144`: **140.2 µs**
+- `max_err = 0.0156` vs NCCL across 50 eager calls and 200 CUDA-graph replays on every shape (`results/v2/roce_r0.log`).
 
 ### v1 Headline Results (measured 2026-12-23/24 on 4× DGX Spark, FP8 KV `fp8_ds_mla`)
 
