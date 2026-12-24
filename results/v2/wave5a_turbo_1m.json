@@ -1,0 +1,191 @@
+{
+  "tag": "wave5a_turbo_1m_mtp3",
+  "prompt_types_c1": {
+    "prose": {
+      "prompt_toks": 46,
+      "comp_toks": 512,
+      "ttft_s": 0.518,
+      "e2e_s": 29.393,
+      "dec_toks_s": 17.7,
+      "e2e_toks_s": 17.42,
+      "spec": {
+        "drafts": 221,
+        "tok_per_step": 2.312
+      }
+    },
+    "coding": {
+      "prompt_toks": 43,
+      "comp_toks": 512,
+      "ttft_s": 0.591,
+      "e2e_s": 26.375,
+      "dec_toks_s": 19.82,
+      "e2e_toks_s": 19.41,
+      "spec": {
+        "drafts": 196,
+        "tok_per_step": 2.607
+      }
+    },
+    "math_reasoning": {
+      "prompt_toks": 74,
+      "comp_toks": 512,
+      "ttft_s": 0.719,
+      "e2e_s": 20.685,
+      "dec_toks_s": 25.59,
+      "e2e_toks_s": 24.75,
+      "spec": {
+        "drafts": 151,
+        "tok_per_step": 3.404
+      }
+    },
+    "json_structured": {
+      "prompt_toks": 73,
+      "comp_toks": 512,
+      "ttft_s": 0.595,
+      "e2e_s": 22.595,
+      "dec_toks_s": 23.23,
+      "e2e_toks_s": 22.66,
+      "spec": {
+        "drafts": 166,
+        "tok_per_step": 3.078
+      }
+    },
+    "summary_analysis": {
+      "prompt_toks": 63,
+      "comp_toks": 512,
+      "ttft_s": 0.699,
+      "e2e_s": 26.185,
+      "dec_toks_s": 20.05,
+      "e2e_toks_s": 19.55,
+      "spec": {
+        "drafts": 196,
+        "tok_per_step": 2.622
+      }
+    }
+  },
+  "concurrency_sweep": {
+    "c1": {
+      "c": 1,
+      "wall_s": 14.47,
+      "total_toks": 256,
+      "avg_ttft_s": 0.5,
+      "max_ttft_s": 0.5,
+      "per_user_dec_toks_s": 18.27,
+      "agg_dec_toks_s": 18.25,
+      "agg_e2e_toks_s": 17.69,
+      "spec": {
+        "drafts": 108,
+        "tok_per_step": 2.361
+      }
+    },
+    "c2": {
+      "c": 2,
+      "wall_s": 18.114,
+      "total_toks": 512,
+      "avg_ttft_s": 0.677,
+      "max_ttft_s": 0.677,
+      "per_user_dec_toks_s": 15.87,
+      "agg_dec_toks_s": 29.25,
+      "agg_e2e_toks_s": 28.27,
+      "spec": {
+        "drafts": 175,
+        "tok_per_step": 2.914
+      }
+    },
+    "c4": {
+      "c": 4,
+      "wall_s": 27.632,
+      "total_toks": 1024,
+      "avg_ttft_s": 0.88,
+      "max_ttft_s": 0.88,
+      "per_user_dec_toks_s": 10.64,
+      "agg_dec_toks_s": 38.13,
+      "agg_e2e_toks_s": 37.06,
+      "spec": {
+        "drafts": 345,
+        "tok_per_step": 2.965
+      }
+    },
+    "c6": {
+      "c": 6,
+      "wall_s": 35.322,
+      "total_toks": 1536,
+      "avg_ttft_s": 1.103,
+      "max_ttft_s": 1.104,
+      "per_user_dec_toks_s": 8.27,
+      "agg_dec_toks_s": 44.71,
+      "agg_e2e_toks_s": 43.49,
+      "spec": {
+        "drafts": 527,
+        "tok_per_step": 2.918
+      }
+    },
+    "c8": {
+      "c": 8,
+      "wall_s": 40.957,
+      "total_toks": 2048,
+      "avg_ttft_s": 1.306,
+      "max_ttft_s": 1.306,
+      "per_user_dec_toks_s": 7.21,
+      "agg_dec_toks_s": 51.45,
+      "agg_e2e_toks_s": 50.0,
+      "spec": {
+        "drafts": 694,
+        "tok_per_step": 2.955
+      }
+    },
+    "c12": {
+      "c": 12,
+      "wall_s": 50.617,
+      "total_toks": 3072,
+      "avg_ttft_s": 2.042,
+      "max_ttft_s": 2.186,
+      "per_user_dec_toks_s": 5.67,
+      "agg_dec_toks_s": 63.0,
+      "agg_e2e_toks_s": 60.69,
+      "spec": {
+        "drafts": 1073,
+        "tok_per_step": 2.862
+      }
+    },
+    "c16": {
+      "c": 16,
+      "wall_s": 60.752,
+      "total_toks": 4096,
+      "avg_ttft_s": 2.144,
+      "max_ttft_s": 2.147,
+      "per_user_dec_toks_s": 4.77,
+      "agg_dec_toks_s": 69.61,
+      "agg_e2e_toks_s": 67.42,
+      "spec": {
+        "drafts": 1476,
+        "tok_per_step": 2.772
+      }
+    }
+  },
+  "needles": {
+    "4000": {
+      "hit": true,
+      "prompt_toks": 3606,
+      "ttft_s": 17.7,
+      "prefill_tps": 203.7,
+      "e2e_s": 21.44,
+      "ans": "CHAMP-4000-9004-SPARK"
+    },
+    "16000": {
+      "hit": true,
+      "prompt_toks": 14216,
+      "ttft_s": 47.24,
+      "prefill_tps": 300.9,
+      "e2e_s": 52.07,
+      "ans": "CHAMP-16000-6019-SPARK"
+    },
+    "60000": {
+      "hit": true,
+      "prompt_toks": 53607,
+      "ttft_s": 164.49,
+      "prefill_tps": 325.9,
+      "e2e_s": 167.73,
+      "ans": "CHAMP-60000-4073-SPARK"
+    }
+  }
+}

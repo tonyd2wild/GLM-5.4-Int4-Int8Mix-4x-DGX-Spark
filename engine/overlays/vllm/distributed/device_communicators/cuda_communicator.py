@@ -210,11 +210,19 @@ class CudaCommunicator(DeviceCommunicatorBase):
             # an MI300 series.
             self.qr_comm = QuickAllReduce(group=self.cpu_group, device=self.device)
 
-        if (
+        _uname = unique_name or ""
+        _want_roce_tp = (
             os.environ.get("VLLM_ROCE_1SHOT_ALLREDUCE", "0") == "1"
+            and _uname.startswith("tp")
+        )
+        _want_roce_dcp = (
+            os.environ.get("VLLM_ROCE_1SHOT_DCP", "0") == "1"
+            and _uname.startswith("dcp")
+        )
+        if (
+            (_want_roce_tp or _want_roce_dcp)
             and self.world_size == 4
             and current_platform.is_cuda()
-            and (unique_name or "").startswith("tp")
             and not envs.VLLM_BATCH_INVARIANT
         ):
             from vllm.distributed.device_communicators.roce_1shot_all_reduce import (
@@ -513,6 +521,9 @@ class CudaCommunicator(DeviceCommunicatorBase):
         # gather-before-GEMM uses dim=0 with tp-aligned (uniform) shards.
         if dim < 0:
             dim += input_.dim()
+        roce_1shot_ar = self.roce_1shot_ar
+        if roce_1shot_ar is not None and roce_1shot_ar.can_all_gather(input_):
+            return roce_1shot_ar.all_gather(input_, dim)
         if dim == 0 and should_nccl_symm_mem_ag_rs():
             return self._all_gather_symm_mem(input_.contiguous())
 
@@ -599,6 +610,14 @@ class CudaCommunicator(DeviceCommunicatorBase):
             )
 
             output = reduce_scatter_batch_invariant(input_tensor, self.device_group)
+        elif (
+            self.roce_1shot_ar is not None
+            and self.roce_1shot_ar.can_reduce_scatter(input_tensor)
+        ):
+            output = torch.empty(
+                output_shape, dtype=input_tensor.dtype, device=input_tensor.device
+            )
+            self.roce_1shot_ar.reduce_scatter_bf16(output, input_tensor)
         elif should_nccl_symm_mem_ag_rs():
             output = self._reduce_scatter_symm_mem(input_tensor)
         else:

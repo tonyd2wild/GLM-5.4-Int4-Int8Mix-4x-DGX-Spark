@@ -1,0 +1,46 @@
+{
+  "passed": 10,
+  "total": 10,
+  "details": {
+    "math_17x23": {
+      "ok": true,
+      "ans": "391"
+    },
+    "capital_jp": {
+      "ok": true,
+      "ans": "Tokyo"
+    },
+    "chem_water": {
+      "ok": true,
+      "ans": "**Chemical formula:** H\u2082O\n\n**Molar mass:** \u2248 18.02 g/mol\n\nTh"
+    },
+    "json_out": {
+      "ok": true,
+      "ans": "{\"a\": 1, \"b\": 2}"
+    },
+    "sort_nums": {
+      "ok": true,
+      "ans": "1, 2, 5, 7, 9"
+    },
+    "py_rev": {
+      "ok": true,
+      "ans": "```python\nreverse = lambda s: s[::-1]\n```\n\nUsage:\n\n```python"
+    },
+    "logic": {
+      "ok": true,
+      "ans": "**Yes.**\n\nThis is a valid syllogism by transitivity: since a"
+    },
+    "primes": {
+      "ok": true,
+      "ans": "The first 5 prime numbers are:\n\n1. **2**\n2. **3**\n3. **5**\n4"
+    },
+    "planet": {
+      "ok": true,
+      "ans": "Mars"
+    },
+    "hex": {
+      "ok": true,
+      "ans": "FF"
+    }
+  }
+}

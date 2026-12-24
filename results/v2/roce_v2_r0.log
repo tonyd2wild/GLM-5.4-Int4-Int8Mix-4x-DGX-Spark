@@ -1,0 +1,19 @@
+=== ROCE_1SHOT v2 (AR + AG + RS) 4-Node Verification ===
+NCCL version 2.31.2+cuda13.3
+/usr/local/lib/python3.14/dist-packages/torch/distributed/c10d_logger.py:83: UserWarning: barrier(): using the device under current context. You can specify `device_id` in `init_process_group` to mute this warning.
+  return func(*args, **kwargs)
+[AR BF16]  1x6144 ( 12.0 KiB) | err=(0.0156,0.0156) | ROCE=  13.4 us vs NCCL= 125.8 us (9.36x)
+[AR BF16]  4x6144 ( 48.0 KiB) | err=(0.0156,0.0156) | ROCE=  28.6 us vs NCCL= 134.6 us (4.71x)
+[AR BF16] 16x6144 (192.0 KiB) | err=(0.0156,0.0156) | ROCE=  80.0 us vs NCCL= 199.5 us (2.49x)
+/usr/local/lib/python3.14/dist-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+[AG FP32] (4, 64)        (  1.0 KiB/r) | err=(0.0000,0.0000) | ROCE=  10.3 us vs NCCL= 113.9 us (11.02x)
+[AG FP32] (16, 64)       (  4.0 KiB/r) | err=(0.0000,0.0000) | ROCE=  11.2 us vs NCCL= 114.5 us (10.24x)
+[AG BF16] (4, 16, 576)   ( 72.0 KiB/r) | err=(0.0000,0.0000) | ROCE=  46.1 us vs NCCL= 166.1 us (3.60x)
+[AG BF16] (16, 16, 576)  (288.0 KiB/r) | err=(0.0000,0.0000) | ROCE= 145.0 us vs NCCL= 491.8 us (3.39x)
+/usr/local/lib/python3.14/dist-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.reduce_scatter_tensor` is deprecated. Please use `torch.distributed.reduce_scatter_single` instead.
+  return func(*args, **kwargs)
+[RS BF16] (64, 4, 512)   ( 256.0 KiB tot) | err=(0.0156,0.0156) | ROCE=  37.8 us vs NCCL= 165.2 us (4.37x)
+[RS BF16] (64, 16, 512)  (1024.0 KiB tot) | err=(0.0156,0.0156) | ROCE= 109.9 us vs NCCL= 441.8 us (4.02x)
+[RS BF16] (64, 32, 512)  (2048.0 KiB tot) | err=(0.0156,0.0156) | ROCE= 207.5 us vs NCCL= 525.9 us (2.53x)
+ALL ROCE_1SHOT v2 CHECKS PASSED!

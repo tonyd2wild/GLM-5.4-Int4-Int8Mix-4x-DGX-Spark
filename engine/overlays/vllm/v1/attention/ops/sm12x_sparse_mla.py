@@ -354,16 +354,17 @@ def flash_mla_with_kvcache_sm12x(
         raise ValueError(f"expected bf16 q [b, s, h, 576], got {q.dtype} {q.shape}")
     if (
         k_cache.dim() != 4
-        or k_cache.shape[2:] != (1, ENTRY_BYTES)
+        or k_cache.shape[2] != 1
+        or k_cache.shape[3] not in (ENTRY_BYTES, 352)
         or k_cache.dtype != torch.uint8
         or k_cache.stride(-1) != 1
     ):
         raise ValueError(
-            "SM12x sparse MLA reads the 656-byte fp8_ds_mla cache only, got "
+            "SM12x sparse MLA reads 656B fp8_ds_mla or 352B nvfp4_ds_mla, got "
             f"{k_cache.dtype} {tuple(k_cache.shape)}"
         )
     if k_cache.stride(0) % 4 or k_cache.stride(1) % 4 or k_cache.storage_offset() % 4:
-        raise ValueError("fp8_ds_mla rows must be 4-byte aligned")
+        raise ValueError("ds_mla rows must be 4-byte aligned")
 
     b, s, h, _ = q.shape
     t = b * s
@@ -376,6 +377,72 @@ def flash_mla_with_kvcache_sm12x(
     rows = indices.reshape(t, topk)
     if rows.stride(-1) != 1:
         rows = rows.contiguous()
+
+    # Dispatch 352-byte nvfp4_ds_mla to native SM121 Blackwell PTX Triton v2 (hoisted scales + direct topk_length)!
+    if k_cache.shape[3] == 352:
+        from vllm.v1.attention.ops.sm12x_nvfp4_mla import _nvfp4_sparse_mla_kernel
+
+        has_tl = False
+        tl_vec: torch.Tensor = rows
+        if topk_length is not None:
+            if topk_length.numel() == t:
+                tl_vec = topk_length.reshape(t).to(torch.int32).contiguous()
+                has_tl = True
+            elif topk_length.numel() == b:
+                tl_vec = topk_length.reshape(b, 1).expand(b, s).reshape(t).to(torch.int32).contiguous()
+                has_tl = True
+            else:
+                cols = torch.arange(topk, device=indices.device)
+                rows = torch.where(
+                    cols < topk_length.view(b, 1, 1), indices, -1
+                ).reshape(t, topk)
+        out = torch.empty((t, h, NOPE_DIM), dtype=q.dtype, device=q.device)
+        lse = torch.empty((t, h), dtype=torch.float32, device=q.device)
+        if t:
+            scale_log2 = float(softmax_scale * _LOG2E)
+            hb = triton.cdiv(h, _HEAD_BLOCK)
+            if splits is not None:
+                n = splits
+                bn = 32 if t == 1 else 64
+                nw = 4 if bn == 32 else 8
+            elif t == 1:
+                bn, nw, n = 32, 4, 16
+            elif has_tl and h > 16 and t <= 8:
+                bn, nw, n = 32, 4, 8
+            elif t <= 16:
+                bn, nw, n = 64, 8, 8
+            elif t <= 32:
+                bn, nw, n = 64, 8, 4
+            elif t <= 64:
+                bn, nw, n = 64, 8, 2
+            else:
+                bn, nw, n = 64, 8, 1
+            if n > 1 and topk > bn:
+                width = -(-topk // (n * bn)) * bn
+                n = -(-topk // width)
+                if n & (n - 1):
+                    p2 = 1 << (n - 1).bit_length()
+                    width = -(-topk // (p2 * bn)) * bn
+                    n = p2
+                p_out = torch.empty((t, n, h, NOPE_DIM), dtype=q.dtype, device=q.device)
+                p_lse = torch.empty((t, n, h), dtype=torch.float32, device=q.device)
+                _nvfp4_sparse_mla_kernel[(t, hb, n)](
+                    q2, cache, rows, tl_vec, p_out, p_lse,
+                    q2.stride(0), q2.stride(1), cache.stride(0), cache.stride(1), rows.stride(0),
+                    cache.shape[0] * cache.shape[1], topk, width, scale_log2,
+                    NUM_HEADS=h, PAGE=cache.shape[1], HEAD_BLOCK=_HEAD_BLOCK, BLOCK_N=bn, NUM_SPLITS=n,
+                    HAS_TOPK_LEN=has_tl, num_warps=nw, num_stages=1,
+                )
+                _merge_splits_kernel[(t, h)](p_out, p_lse, out, lse, NUM_HEADS=h, NUM_SPLITS=n, num_warps=4)
+            else:
+                _nvfp4_sparse_mla_kernel[(t, hb, 1)](
+                    q2, cache, rows, tl_vec, out, lse,
+                    q2.stride(0), q2.stride(1), cache.stride(0), cache.stride(1), rows.stride(0),
+                    cache.shape[0] * cache.shape[1], topk, topk, scale_log2,
+                    NUM_HEADS=h, PAGE=cache.shape[1], HEAD_BLOCK=_HEAD_BLOCK, BLOCK_N=bn, NUM_SPLITS=1,
+                    HAS_TOPK_LEN=has_tl, num_warps=nw, num_stages=1,
+                )
+        return out.view(b, s, h, NOPE_DIM), lse.view(b, s, h).transpose(1, 2)
 
     # Check if FlashInfer SM120 CUDA path is eligible and faster for this shape
     fi_contig = (

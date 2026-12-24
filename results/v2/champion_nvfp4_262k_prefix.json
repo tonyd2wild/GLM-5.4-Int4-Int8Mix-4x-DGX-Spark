@@ -1,0 +1,16 @@
+{
+  "cold": {
+    "prompt_toks": 14216,
+    "ttft_s": 24.031,
+    "e2e_s": 25.359,
+    "prefill_tps": 591.6,
+    "ans": ""
+  },
+  "warm": {
+    "prompt_toks": 14216,
+    "ttft_s": 0.209,
+    "e2e_s": 1.265,
+    "speedup_x": 114.98,
+    "ans": ""
+  }
+}

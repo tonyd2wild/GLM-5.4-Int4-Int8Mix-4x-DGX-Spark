@@ -5,6 +5,7 @@ vllm/models/glm_loop/nvidia/attention.py
 vllm/models/glm_loop/nvidia/mtp.py
 vllm/v1/attention/backends/mla/flashmla_sparse.py
 vllm/v1/attention/ops/sm12x_sparse_mla.py
+vllm/v1/attention/ops/sm12x_nvfp4_mla.py
 vllm/distributed/device_communicators/cuda_communicator.py
 vllm/distributed/device_communicators/roce_1shot_all_reduce.py
 vllm/v1/worker/gpu/sample/prompt_logprob.py

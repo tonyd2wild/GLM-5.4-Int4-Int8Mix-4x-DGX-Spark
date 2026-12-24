@@ -1,0 +1,215 @@
+{
+  "tag": "champion_nvfp4_262k_mtp3",
+  "prompt_types_c1": {
+    "prose": {
+      "prompt_toks": 46,
+      "comp_toks": 512,
+      "ttft_s": 0.499,
+      "e2e_s": 25.165,
+      "dec_toks_s": 20.72,
+      "e2e_toks_s": 20.35,
+      "spec": {
+        "drafts": 213,
+        "tok_per_step": 2.408
+      }
+    },
+    "coding": {
+      "prompt_toks": 43,
+      "comp_toks": 512,
+      "ttft_s": 0.486,
+      "e2e_s": 22.897,
+      "dec_toks_s": 22.8,
+      "e2e_toks_s": 22.36,
+      "spec": {
+        "drafts": 187,
+        "tok_per_step": 2.749
+      }
+    },
+    "math_reasoning": {
+      "prompt_toks": 74,
+      "comp_toks": 512,
+      "ttft_s": 0.548,
+      "e2e_s": 18.905,
+      "dec_toks_s": 27.84,
+      "e2e_toks_s": 27.08,
+      "spec": {
+        "drafts": 152,
+        "tok_per_step": 3.362
+      }
+    },
+    "json_structured": {
+      "prompt_toks": 73,
+      "comp_toks": 512,
+      "ttft_s": 0.561,
+      "e2e_s": 19.366,
+      "dec_toks_s": 27.17,
+      "e2e_toks_s": 26.44,
+      "spec": {
+        "drafts": 160,
+        "tok_per_step": 3.206
+      }
+    },
+    "summary_analysis": {
+      "prompt_toks": 63,
+      "comp_toks": 512,
+      "ttft_s": 0.526,
+      "e2e_s": 24.346,
+      "dec_toks_s": 21.45,
+      "e2e_toks_s": 21.03,
+      "spec": {
+        "drafts": 203,
+        "tok_per_step": 2.532
+      }
+    }
+  },
+  "concurrency_sweep": {
+    "c1": {
+      "c": 1,
+      "wall_s": 12.972,
+      "total_toks": 256,
+      "avg_ttft_s": 0.444,
+      "max_ttft_s": 0.444,
+      "per_user_dec_toks_s": 20.37,
+      "agg_dec_toks_s": 20.36,
+      "agg_e2e_toks_s": 19.74,
+      "spec": {
+        "drafts": 108,
+        "tok_per_step": 2.38
+      }
+    },
+    "c2": {
+      "c": 2,
+      "wall_s": 17.013,
+      "total_toks": 512,
+      "avg_ttft_s": 0.559,
+      "max_ttft_s": 0.559,
+      "per_user_dec_toks_s": 18.44,
+      "agg_dec_toks_s": 31.0,
+      "agg_e2e_toks_s": 30.1,
+      "spec": {
+        "drafts": 176,
+        "tok_per_step": 2.915
+      }
+    },
+    "c4": {
+      "c": 4,
+      "wall_s": 23.293,
+      "total_toks": 1024,
+      "avg_ttft_s": 0.974,
+      "max_ttft_s": 1.148,
+      "per_user_dec_toks_s": 12.47,
+      "agg_dec_toks_s": 45.7,
+      "agg_e2e_toks_s": 43.96,
+      "spec": {
+        "drafts": 336,
+        "tok_per_step": 3.048
+      }
+    },
+    "c6": {
+      "c": 6,
+      "wall_s": 30.669,
+      "total_toks": 1536,
+      "avg_ttft_s": 1.104,
+      "max_ttft_s": 1.236,
+      "per_user_dec_toks_s": 9.5,
+      "agg_dec_toks_s": 51.75,
+      "agg_e2e_toks_s": 50.08,
+      "spec": {
+        "drafts": 523,
+        "tok_per_step": 2.933
+      }
+    },
+    "c8": {
+      "c": 8,
+      "wall_s": 34.775,
+      "total_toks": 2048,
+      "avg_ttft_s": 0.905,
+      "max_ttft_s": 0.906,
+      "per_user_dec_toks_s": 8.08,
+      "agg_dec_toks_s": 60.23,
+      "agg_e2e_toks_s": 58.89,
+      "spec": {
+        "drafts": 714,
+        "tok_per_step": 2.866
+      }
+    },
+    "c12": {
+      "c": 12,
+      "wall_s": 42.8,
+      "total_toks": 3072,
+      "avg_ttft_s": 1.081,
+      "max_ttft_s": 1.084,
+      "per_user_dec_toks_s": 6.64,
+      "agg_dec_toks_s": 73.35,
+      "agg_e2e_toks_s": 71.78,
+      "spec": {
+        "drafts": 1067,
+        "tok_per_step": 2.881
+      }
+    },
+    "c16": {
+      "c": 16,
+      "wall_s": 49.128,
+      "total_toks": 4096,
+      "avg_ttft_s": 1.226,
+      "max_ttft_s": 1.228,
+      "per_user_dec_toks_s": 5.81,
+      "agg_dec_toks_s": 85.17,
+      "agg_e2e_toks_s": 83.37,
+      "spec": {
+        "drafts": 1445,
+        "tok_per_step": 2.835
+      }
+    }
+  },
+  "needles": {
+    "4000": {
+      "hit": true,
+      "prompt_toks": 3606,
+      "ttft_s": 6.6,
+      "prefill_tps": 546.6,
+      "e2e_s": 9.81,
+      "ans": "CHAMP-4000-9004-SPARK"
+    },
+    "16000": {
+      "hit": true,
+      "prompt_toks": 14216,
+      "ttft_s": 24.62,
+      "prefill_tps": 577.4,
+      "e2e_s": 28.33,
+      "ans": "CHAMP-16000-6019-SPARK"
+    },
+    "60000": {
+      "hit": true,
+      "prompt_toks": 53607,
+      "ttft_s": 95.69,
+      "prefill_tps": 560.2,
+      "e2e_s": 98.46,
+      "ans": "CHAMP-60000-4073-SPARK"
+    },
+    "100000": {
+      "hit": true,
+      "prompt_toks": 89202,
+      "ttft_s": 168.96,
+      "prefill_tps": 527.9,
+      "e2e_s": 172.71,
+      "ans": "CHAMP-100000-3122-SPARK"
+    },
+    "200000": {
+      "hit": true,
+      "prompt_toks": 178460,
+      "ttft_s": 354.88,
+      "prefill_tps": 502.9,
+      "e2e_s": 358.18,
+      "ans": "CHAMP-200000-5244-SPARK"
+    },
+    "250000": {
+      "hit": true,
+      "prompt_toks": 223369,
+      "ttft_s": 465.06,
+      "prefill_tps": 480.3,
+      "e2e_s": 468.98,
+      "ans": "CHAMP-250000-6305-SPARK"
+    }
+  }
+}

@@ -1,0 +1,183 @@
+{
+  "tag": "wave5b_nvfp4_262k_mtp2",
+  "prompt_types_c1": {
+    "prose": {
+      "prompt_toks": 46,
+      "comp_toks": 512,
+      "ttft_s": 0.528,
+      "e2e_s": 24.135,
+      "dec_toks_s": 21.65,
+      "e2e_toks_s": 21.21,
+      "spec": {
+        "drafts": 233,
+        "tok_per_step": 2.202
+      }
+    },
+    "coding": {
+      "prompt_toks": 43,
+      "comp_toks": 512,
+      "ttft_s": 0.491,
+      "e2e_s": 21.859,
+      "dec_toks_s": 23.92,
+      "e2e_toks_s": 23.42,
+      "spec": {
+        "drafts": 207,
+        "tok_per_step": 2.478
+      }
+    },
+    "math_reasoning": {
+      "prompt_toks": 74,
+      "comp_toks": 512,
+      "ttft_s": 0.528,
+      "e2e_s": 20.41,
+      "dec_toks_s": 25.7,
+      "e2e_toks_s": 25.09,
+      "spec": {
+        "drafts": 193,
+        "tok_per_step": 2.653
+      }
+    },
+    "json_structured": {
+      "prompt_toks": 73,
+      "comp_toks": 512,
+      "ttft_s": 0.567,
+      "e2e_s": 20.324,
+      "dec_toks_s": 25.86,
+      "e2e_toks_s": 25.19,
+      "spec": {
+        "drafts": 192,
+        "tok_per_step": 2.661
+      }
+    },
+    "summary_analysis": {
+      "prompt_toks": 63,
+      "comp_toks": 512,
+      "ttft_s": 0.502,
+      "e2e_s": 22.711,
+      "dec_toks_s": 23.01,
+      "e2e_toks_s": 22.54,
+      "spec": {
+        "drafts": 220,
+        "tok_per_step": 2.327
+      }
+    }
+  },
+  "concurrency_sweep": {
+    "c1": {
+      "c": 1,
+      "wall_s": 12.515,
+      "total_toks": 256,
+      "avg_ttft_s": 0.458,
+      "max_ttft_s": 0.458,
+      "per_user_dec_toks_s": 21.16,
+      "agg_dec_toks_s": 21.15,
+      "agg_e2e_toks_s": 20.46,
+      "spec": {
+        "drafts": 119,
+        "tok_per_step": 2.151
+      }
+    },
+    "c2": {
+      "c": 2,
+      "wall_s": 15.725,
+      "total_toks": 512,
+      "avg_ttft_s": 0.545,
+      "max_ttft_s": 0.545,
+      "per_user_dec_toks_s": 17.99,
+      "agg_dec_toks_s": 33.6,
+      "agg_e2e_toks_s": 32.56,
+      "spec": {
+        "drafts": 202,
+        "tok_per_step": 2.535
+      }
+    },
+    "c4": {
+      "c": 4,
+      "wall_s": 23.808,
+      "total_toks": 1024,
+      "avg_ttft_s": 0.946,
+      "max_ttft_s": 1.117,
+      "per_user_dec_toks_s": 11.96,
+      "agg_dec_toks_s": 44.62,
+      "agg_e2e_toks_s": 43.01,
+      "spec": {
+        "drafts": 408,
+        "tok_per_step": 2.515
+      }
+    },
+    "c6": {
+      "c": 6,
+      "wall_s": 29.874,
+      "total_toks": 1536,
+      "avg_ttft_s": 1.086,
+      "max_ttft_s": 1.215,
+      "per_user_dec_toks_s": 9.54,
+      "agg_dec_toks_s": 53.15,
+      "agg_e2e_toks_s": 51.42,
+      "spec": {
+        "drafts": 611,
+        "tok_per_step": 2.512
+      }
+    },
+    "c8": {
+      "c": 8,
+      "wall_s": 33.208,
+      "total_toks": 2048,
+      "avg_ttft_s": 0.878,
+      "max_ttft_s": 0.879,
+      "per_user_dec_toks_s": 8.29,
+      "agg_dec_toks_s": 63.1,
+      "agg_e2e_toks_s": 61.67,
+      "spec": {
+        "drafts": 800,
+        "tok_per_step": 2.558
+      }
+    },
+    "c12": {
+      "c": 12,
+      "wall_s": 42.779,
+      "total_toks": 3072,
+      "avg_ttft_s": 1.065,
+      "max_ttft_s": 1.067,
+      "per_user_dec_toks_s": 6.43,
+      "agg_dec_toks_s": 73.36,
+      "agg_e2e_toks_s": 71.81,
+      "spec": {
+        "drafts": 1245,
+        "tok_per_step": 2.47
+      }
+    },
+    "c16": {
+      "c": 16,
+      "wall_s": 48.944,
+      "total_toks": 4096,
+      "avg_ttft_s": 1.776,
+      "max_ttft_s": 1.939,
+      "per_user_dec_toks_s": 5.71,
+      "agg_dec_toks_s": 86.5,
+      "agg_e2e_toks_s": 83.69,
+      "spec": {
+        "drafts": 1641,
+        "tok_per_step": 2.494
+      }
+    }
+  },
+  "needles": {
+    "4000": {
+      "hit": true,
+      "prompt_toks": 3606,
+      "ttft_s": 6.16,
+      "prefill_tps": 585.5,
+      "e2e_s": 9.13,
+      "ans": "CHAMP-4000-9004-SPARK"
+    },
+    "16000": {
+      "hit": true,
+      "prompt_toks": 14216,
+      "ttft_s": 24.88,
+      "prefill_tps": 571.5,
+      "e2e_s": 27.92,
+      "ans": "CHAMP-16000-6019-SPARK"
+    }
+  }
+}

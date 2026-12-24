@@ -238,12 +238,13 @@ class GlmLoopForCausalLMConfig(VerifyAndUpdateConfig):
             and current_platform.is_device_capability_family(120)
         )
         if is_sm12x:
-            if requested_cache_dtype not in ("auto", "fp8", "fp8_ds_mla"):
+            if requested_cache_dtype not in ("auto", "fp8", "fp8_ds_mla", "nvfp4_ds_mla"):
                 raise ValueError(
-                    "GLM LoopLM on SM12x supports only --kv-cache-dtype "
-                    f"fp8_ds_mla, got {requested_cache_dtype!r}"
+                    "GLM LoopLM on SM12x supports --kv-cache-dtype "
+                    f"fp8_ds_mla or nvfp4_ds_mla, got {requested_cache_dtype!r}"
                 )
-            requested_cache_dtype = cache_config.cache_dtype = "fp8_ds_mla"
+            if requested_cache_dtype != "nvfp4_ds_mla":
+                requested_cache_dtype = cache_config.cache_dtype = "fp8_ds_mla"
         GlmMoeDsaForCausalLM.verify_and_update_config(vllm_config)
 
         hf_config = vllm_config.model_config.hf_text_config

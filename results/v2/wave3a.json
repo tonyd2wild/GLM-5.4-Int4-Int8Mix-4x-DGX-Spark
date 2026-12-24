@@ -1,0 +1,145 @@
+{
+  "tag": "wave3a_nvfp4_dcp1_262k_mtp3",
+  "sanity": {
+    "passed": 10,
+    "total": 10,
+    "details": {
+      "math_17x23": {
+        "ok": true,
+        "ans": "391"
+      },
+      "capital_jp": {
+        "ok": true,
+        "ans": "Tokyo"
+      },
+      "chem_water": {
+        "ok": true,
+        "ans": "**Chemical formula:** H\u2082O\n\n**Molar mass:** ~18.02 g/mol (2 \u00d7"
+      },
+      "json_out": {
+        "ok": true,
+        "ans": "{\"a\": 1, \"b\": 2}"
+      },
+      "sort_nums": {
+        "ok": true,
+        "ans": "1, 2, 5, 7, 9"
+      },
+      "py_rev": {
+        "ok": true,
+        "ans": "```python\nreverse = lambda s: s[::-1]\n```\n\nExample usage:\n\n`"
+      },
+      "logic": {
+        "ok": true,
+        "ans": "**Yes.**\n\nThis is a valid syllogism by transitivity: if all "
+      },
+      "primes": {
+        "ok": true,
+        "ans": "2, 3, 5, 7, 11"
+      },
+      "planet": {
+        "ok": true,
+        "ans": "Mars"
+      },
+      "hex": {
+        "ok": true,
+        "ans": "FF"
+      }
+    }
+  },
+  "c1": {
+    "c1_prose_256": {
+      "prompt_toks": 36,
+      "comp_toks": 256,
+      "ttft_s": 0.43,
+      "e2e_s": 11.613,
+      "dec_toks_s": 22.802,
+      "e2e_toks_s": 22.044,
+      "spec": {
+        "drafts": 96,
+        "tok_per_step": 2.667,
+        "pos_acc": {}
+      }
+    },
+    "c1_prose_512": {
+      "prompt_toks": 44,
+      "comp_toks": 512,
+      "ttft_s": 0.467,
+      "e2e_s": 22.099,
+      "dec_toks_s": 23.623,
+      "e2e_toks_s": 23.169,
+      "spec": {
+        "drafts": 186,
+        "tok_per_step": 2.747,
+        "pos_acc": {}
+      }
+    },
+    "c1_code_512": {
+      "prompt_toks": 40,
+      "comp_toks": 512,
+      "ttft_s": 0.4,
+      "e2e_s": 21.949,
+      "dec_toks_s": 23.714,
+      "e2e_toks_s": 23.327,
+      "spec": {
+        "drafts": 181,
+        "tok_per_step": 2.834,
+        "pos_acc": {}
+      }
+    }
+  },
+  "c4": {
+    "wall_s": 24.454,
+    "total_toks": 1024,
+    "avg_ttft_s": 0.602,
+    "avg_per_req_dec": 11.28,
+    "agg_dec_toks_s": 42.76,
+    "agg_e2e_toks_s": 41.87,
+    "spec": {
+      "drafts": 387,
+      "tok_per_step": 2.651,
+      "pos_acc": {}
+    }
+  },
+  "needles": {
+    "16000": {
+      "hit": true,
+      "prompt_toks": 14316,
+      "ttft_s": 25.79,
+      "prefill_tps": 555.0,
+      "e2e_s": 28.9,
+      "ans": "SPARK-16000-5012-OMEGA"
+    },
+    "60000": {
+      "hit": true,
+      "prompt_toks": 53797,
+      "ttft_s": 94.82,
+      "prefill_tps": 567.3,
+      "e2e_s": 97.48,
+      "ans": "SPARK-60000-7046-OMEGA"
+    },
+    "100000": {
+      "hit": true,
+      "prompt_toks": 89242,
+      "ttft_s": 161.22,
+      "prefill_tps": 553.5,
+      "e2e_s": 163.97,
+      "ans": "SPARK-100000-8077-OMEGA"
+    },
+    "200000": {
+      "hit": true,
+      "prompt_toks": 178315,
+      "ttft_s": 342.07,
+      "prefill_tps": 521.3,
+      "e2e_s": 346.86,
+      "ans": "SPARK-200000-6155-OMEGA"
+    },
+    "250000": {
+      "hit": true,
+      "prompt_toks": 223177,
+      "ttft_s": 441.84,
+      "prefill_tps": 505.1,
+      "e2e_s": 446.24,
+      "ans": "SPARK-250000-5194-OMEGA"
+    }
+  }
+}

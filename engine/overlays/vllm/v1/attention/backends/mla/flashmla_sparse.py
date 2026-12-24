@@ -324,15 +324,16 @@ class FlashMLASparseBackend(AttentionBackend):
         if device_capability.major == 12 and kv_cache_dtype not in (
             "fp8_ds_mla",
             "fp8",
+            "nvfp4_ds_mla",
         ):
             return (
-                "FLASHMLA_SPARSE on SM12x supports only the fp8_ds_mla kv-cache "
-                f"dtype, got {kv_cache_dtype}"
+                "FLASHMLA_SPARSE on SM12x supports fp8_ds_mla or nvfp4_ds_mla "
+                f"kv-cache dtype, got {kv_cache_dtype}"
             )
-        if kv_cache_dtype == "nvfp4_ds_mla" and device_capability.major != 10:
+        if kv_cache_dtype == "nvfp4_ds_mla" and device_capability.major not in (10, 12):
             return (
                 f"FLASHMLA_SPARSE only supports the {kv_cache_dtype} kv-cache "
-                "dtype on SM100 (Blackwell)"
+                "dtype on SM100/SM120 (Blackwell)"
             )
         return None
 
@@ -1491,6 +1492,36 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
         # The head-padding slice above can leave `out` non-contiguous, and the
         # DCP combines (reduce_scatter, direct A2A) need packed heads.
         return out.contiguous(), lse
+
+    def do_kv_cache_update(
+        self,
+        kv_c_normed: torch.Tensor,
+        k_pe: torch.Tensor,
+        kv_cache: torch.Tensor,
+        slot_mapping: torch.Tensor,
+        kv_cache_dtype: str,
+        k_scale: torch.Tensor,
+        skip_scale: bool = False,
+    ) -> None:
+        if kv_cache_dtype == "nvfp4_ds_mla" and _is_sm12x():
+            if kv_cache.numel() == 0:
+                return
+            from vllm.v1.attention.ops.sm12x_nvfp4_mla import triton_store_nvfp4_ds_mla
+
+            kpe = k_pe.squeeze(1) if k_pe.dim() == 3 else k_pe
+            triton_store_nvfp4_ds_mla(
+                kv_c_normed, kpe, kv_cache, slot_mapping.flatten()
+            )
+            return
+        super().do_kv_cache_update(
+            kv_c_normed,
+            k_pe,
+            kv_cache,
+            slot_mapping,
+            kv_cache_dtype,
+            k_scale,
+            skip_scale=skip_scale,
+        )
 
     def _fp8_flash_mla_kernel(
         self,

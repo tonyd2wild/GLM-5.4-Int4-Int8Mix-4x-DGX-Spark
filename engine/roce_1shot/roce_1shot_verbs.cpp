@@ -19,14 +19,15 @@ namespace {
 
 constexpr int WORLD = 4;
 constexpr int SLOTS = 8;
-constexpr size_t MAX_BYTES = 524288;  // 512 KiB
+constexpr size_t RECV_MAX_BYTES = 524288;   // 512 KiB per peer slot
+constexpr size_t SEND_MAX_BYTES = 2097152;  // 2 MiB (4 x 512 KiB for reduce-scatter)
 
 struct alignas(64) ShmRegion {
   alignas(64) volatile uint64_t gpu_go_seq;
   alignas(64) volatile uint64_t cpu_ready_seq;
   alignas(64) volatile uint32_t slot_nbytes[SLOTS];
-  alignas(64) uint8_t send_buf[SLOTS][MAX_BYTES];
-  alignas(64) uint8_t recv_buf[SLOTS][WORLD][MAX_BYTES];
+  alignas(64) uint8_t send_buf[SLOTS][SEND_MAX_BYTES];
+  alignas(64) uint8_t recv_buf[SLOTS][WORLD][RECV_MAX_BYTES];
 };
 
 struct RoceArHandle {
@@ -81,7 +82,9 @@ void poller_loop(RoceArHandle* h) {
     while (sent_seq < go) {
       ++sent_seq;
       const int slot = static_cast<int>(sent_seq & (SLOTS - 1));
-      const uint32_t nbytes = __atomic_load_n(&h->region->slot_nbytes[slot], __ATOMIC_RELAXED);
+      const uint32_t raw_nb = __atomic_load_n(&h->region->slot_nbytes[slot], __ATOMIC_RELAXED);
+      const bool is_scatter = (raw_nb & 0x80000000u) != 0;
+      const uint32_t nbytes = raw_nb & 0x7FFFFFFFu;
       const bool signaled = ((sent_seq & 3) == 0);
       const uint32_t imm = htonl((static_cast<uint32_t>(my_rank) << 28) |
                                  (static_cast<uint32_t>(sent_seq) & 0x0FFFFFFFu));
@@ -89,7 +92,8 @@ void poller_loop(RoceArHandle* h) {
       for (int p = 0; p < WORLD; ++p) {
         if (p == my_rank) continue;
         ibv_sge sge{};
-        sge.addr = reinterpret_cast<uint64_t>(&h->region->send_buf[slot][0]);
+        const size_t send_off = is_scatter ? (static_cast<size_t>(p) * nbytes) : 0;
+        sge.addr = reinterpret_cast<uint64_t>(&h->region->send_buf[slot][send_off]);
         sge.length = nbytes;
         sge.lkey = h->mr->lkey;
 
@@ -103,7 +107,7 @@ void poller_loop(RoceArHandle* h) {
                         (nbytes <= 256 ? static_cast<unsigned>(IBV_SEND_INLINE) : 0u);
         wr.wr.rdma.remote_addr =
             h->remote_addrs[p] + offsetof(ShmRegion, recv_buf) +
-            (static_cast<size_t>(slot) * WORLD + static_cast<size_t>(my_rank)) * MAX_BYTES;
+            (static_cast<size_t>(slot) * WORLD + static_cast<size_t>(my_rank)) * RECV_MAX_BYTES;
         wr.wr.rdma.rkey = h->remote_rkeys[p];
 
         ibv_send_wr* bad_wr = nullptr;

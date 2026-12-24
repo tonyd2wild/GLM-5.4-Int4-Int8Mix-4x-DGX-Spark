@@ -20,9 +20,9 @@ quantized_by: Tech2wild
 
 # Tech2wild/GLM-5.4-Int4-Int8Mix
 
-Mixed-precision `compressed-tensors` (`pack-quantized`) quantization of **`zai-org/GLM-5.4-BF16`** — **v1 working checkpoint**, verified end-to-end on **4× NVIDIA DGX Spark (`sm_121` / GB10, 128 GB unified memory each)** with **FP8 KV cache (`fp8_ds_mla`)**, **CUDA graphs**, **Int8 MTP speculative decoding (`k=1` to `k=4`)**, and up to **262K context (`DCP=4`)**.
+Mixed-precision `compressed-tensors` (`pack-quantized`) quantization of **`zai-org/GLM-5.4-BF16`** — **v3 verified release** on **4× NVIDIA DGX Spark (`sm_121` / GB10, 128 GB unified memory each)** with **native SM121 NVFP4 KV cache (`nvfp4_ds_mla`, 352 B/tok)**, **FP8 KV (`fp8_ds_mla`)**, **custom 1-shot RoCE RDMA Verbs (`ROCE_1SHOT v2`)**, **CUDA graphs**, **Int8 MTP speculative decoding (`k=1..5`)**, and up to **1M context (`1,059,987–1,089,128` KV pool at `DCP=4`)**.
 
-> **Serving overlays:** Stock `vllm/vllm-openai:glm54` (`arm64`) does not include `sm_121` sparse-MLA kernels for GLM-5.4's two-bank loop attention. Serve with the 7 read-only bind-mounted overlay files and launcher in [`tonyd2wild/GLM-5.4-Int4-Int8Mix-4x-DGX-Spark`](https://github.com/tonyd2wild/GLM-5.4-Int4-Int8Mix-4x-DGX-Spark).
+> **Serving overlays & charts:** Stock `vllm/vllm-openai:glm54` (`arm64`) does not include `sm_121` sparse-MLA / NVFP4 KV kernels for GLM-5.4's two-bank loop attention. Serve with the 11 read-only bind-mounted overlay files, `ROCE_1SHOT v2` RDMA library, and turnkey `MODE=...` launcher in [`tonyd2wild/GLM-5.4-Int4-Int8Mix-4x-DGX-Spark`](https://github.com/tonyd2wild/GLM-5.4-Int4-Int8Mix-4x-DGX-Spark).
 
 ---
 
@@ -84,26 +84,20 @@ Mixed-precision `compressed-tensors` (`pack-quantized`) quantization of **`zai-o
 
 ---
 
-## Measured Performance (4× NVIDIA DGX Spark, TP4 over RoCE, FP8 KV `fp8_ds_mla`)
+## Measured Performance (4× NVIDIA DGX Spark, TP4 over RoCE, v3 Final)
 
-Tested on `vllm/vllm-openai:glm54` (`arm64`, manifest `sha256:bde579c2994540ae6b205f1fa139b0323893f207f5499236687dd7e4652e4238`) with the 7-file `sm12x` overlay.
+Tested on `vllm/vllm-openai:glm54` (`arm64`, manifest `sha256:bde579c2994540ae6b205f1fa139b0323893f207f5499236687dd7e4652e4238`) with the 11-file `sm12x` overlay, native SM121 `v2_hoist` `nvfp4_ds_mla` / FlashInfer `fp8_ds_mla`, and `ROCE_1SHOT v2` RDMA Verbs (`AR` up to **9.36×**, `AG` up to **11.02×**, `RS` up to **4.37×** vs NCCL 2.31).
 
-| Configuration | Context / FP8 KV Pool | `c=1` Decode | `c=4` Agg Decode | Cold Prefill | MTP Acceptance | Weights / Rank |
-|---|---|---:|---:|---:|---|---:|
-| Baseline (`DCP=1`, `SPLITS=1`, eager, `MTP=0`) | 65K / `69,560` tok (`3.73 GiB`) | 5.56 e2e | 17.30 e2e | ~367 tok/s | n/a | 94.81 GiB |
-| High-Batch (`DCP=1`, `SPLITS=8`, graphs, `MTP=1`) | 131K / `137,950` tok (`7.26 GiB`) | 17.87 tok/s | **39.73 tok/s** | ~348 tok/s | `p0=83.5%` (1.83 tok/step) | 97.34 GiB |
-| **Speed (`DCP=1`, `SPLITS=8`, graphs, `MTP=4`)** | 131K / `137,950` tok (`7.26 GiB`) | **18.53–18.71 tok/s** *(22.1 code)* | 33.07 tok/s | **~359 tok/s** | `p0=79.3%, p1=54.7%, p2=37.8%, p3=24.2%` (**2.96 tok/step**) | 97.34 GiB |
-| Long-Ctx (`DCP=4`, `SPLITS=8`, graphs, `MTP=3`) | **262K / `288,094` tok** (`3.91 GiB`)¹ | 15.31 tok/s | 26.32 tok/s | ~126 tok/s | `p0=83.1%, p1=55.6%, p2=40.6%` (**2.79 tok/step**) | 99.05 GiB |
+| Preset (`MODE=`) | Context / KV Pool | `c=1` Decode (Prose / Code / Math / JSON) | `c=4` Agg | `c=16` Agg | Cold Prefill | Sanity / Needles |
+|---|---|---|---:|---:|---:|---|
+| **`speed_256k`** (`nvfp4`, `MTP=2`) | **262K / `264,996`** | **21.65 / 23.92** / 25.70 / 25.86 | 44.62 | **86.50** | **585.5** (`4K`) | **10/10**, 4K/16K PASS |
+| **`speed_256k_mtp3`** (`nvfp4`, `MTP=3`) | **262K / `264,996`** | 20.72 / 22.80 / **27.84** / 27.17 | **45.70** | 85.17 | 577.4 (`16K`), 480.3 (`250K`) | **10/10**, **6/6 PASS (`4K..250K`)** |
+| **`fp8_131k`** (`fp8`, `MTP=3`) | 131K / `135,643`–`140,816` | 21.03 / 23.07 / 26.54 / **28.16** | 43.05 | **86.55** | **633.3** (`60K`), **611.1** (`100K`) | **10/10**, 4K/16K/60K/100K PASS |
+| **`dcp2_512k`** (`nvfp4`, `DCP=2`, `MTP=3`) | **524K / `536,319`** | 20.22 / 20.59 *(w3b)* | 40.16 | — | 396–422 | **10/10**, 16K/60K/200K PASS |
+| **`dcp4_1m`** (`nvfp4`, `DCP=4`, `RDMA DCP`) | **1M / `1,059,987`–`1,089,128`** | 17.70 / 19.82 / **25.59** / 23.23 | 38.13 | **69.61** | **325.9** (`60K`) | **10/10**, 4K/16K/60K/200K PASS |
 
-¹ *At `KV_CACHE_BYTES=6500000000` (`6.05 GiB/rank`), `DCP=4` yields **`445,716` tokens** (`1.70×` at 262,144), though tighter RAM causes swapping under heavy prefill. `KV_CACHE_BYTES=4200000000` (`3.91 GiB/rank`) gives `288,094` tokens with `4.6–6.2 GiB` idle `MemAvailable`.*
-
-- **Missing / unexpected tensors:** `0 / 0` across every boot.
-- **TTFT (Speed Mode `MTP=4`):** `0.44–0.48 s` (`c=1`), `0.96 s` avg (`c=4`).
-- **Idle `MemAvailable` (Reddie / Spark 4 / Asusi / Bluey):**
-  - 65K baseline: `11.7 / 13.3 / 13.3 / 13.3 GiB`
-  - 131K `MTP=1`: `4.7 / 6.3 / 6.3 / 6.3 GiB`
-  - 131K `MTP=4`: `4.1 / 5.7 / 5.7 / 5.8 GiB` *(after 63.7K needle: `1.3 / 2.9 / 2.8 / 2.8 GiB`)*
-  - 262K `DCP=4, MTP=3` (4.2 GB KV): `4.6 / 6.2 / 6.1 / 5.6 GiB` *(after 63.6K needle: `1.6 / 3.5 / 3.4 / 3.6 GiB`)*
+- **16K Prefix-Cache Warm Hit (`NVFP4 262K`):** `24.031 s →` **`0.209 s`** (**`114.98×` speedup**).
+- **Zero swap growth** across all `DCP=1` runs; full `c=1..c=16` scaling charts and raw JSONs in [`tonyd2wild/GLM-5.4-Int4-Int8Mix-4x-DGX-Spark`](https://github.com/tonyd2wild/GLM-5.4-Int4-Int8Mix-4x-DGX-Spark).
 
 ---
 
