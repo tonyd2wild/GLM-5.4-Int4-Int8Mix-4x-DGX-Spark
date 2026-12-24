@@ -1,0 +1,11 @@
+vllm/vllm-openai:glm54, arm64, digest sha256:81ec2fad27c3..., vllm 0.1.dev26450+g3f71d086c
+Python 3.14 | torch 2.14.0+cu130 | base CUDA 13.2.1 (NVIDIA_REQUIRE_CUDA cuda>=13.2) | NCCL 2.31.2
+triton 3.8.0 (tokenspeed_triton 3.9.10) | flashinfer 0.7.6.post1, jit cache has sm120f and sm121a
+compressed-tensors 0.20.1 | transformers 5.24.1 | nvidia_cutlass_dsl 4.8.0
+TORCH_CUDA_ARCH_LIST "7.5 8.0 8.6 8.9 9.0 10.0 11.0 12.0"
+GPU code in the compiled extensions (read from the fatbins, fat_vllm.txt / fat_torch.txt):
+  vllm _C, _moe_C        up to sm_120, no sm_121
+  vllm _flashmla_C       sm_90 and sm_100 only  <- why the Triton kernel exists
+  deep_gemm              none, JIT-compiled with nvcc; ships sm120 MQA sources
+  libtorch_cuda          includes sm_120 and one sm_121 entry
+Image against PR 77220: 42 files differ, no SM12x work (diff/image_vs_pr77220.diff).

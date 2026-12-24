@@ -1,0 +1,11 @@
+--- a/vllm/models/deepseek_v32/nvidia/ops/fused_q_cutedsl.py
++++ b/vllm/models/deepseek_v32/nvidia/ops/fused_q_cutedsl.py
+@@ -35,6 +35,8 @@
+ ) -> bool:
+     if not (
+         current_platform.has_device_capability(100)
++        # SM12x takes fused_q's Triton kernel.
++        and not current_platform.is_device_capability_family(120)
+         and q_pe.dtype == torch.bfloat16
+         and q_pe.shape[-1] == 64
+         and (

@@ -1,0 +1,38 @@
+--- a/vllm/model_executor/models/config.py
++++ b/vllm/model_executor/models/config.py
+@@ -231,6 +231,19 @@
+ 
+         cache_config = vllm_config.cache_config
+         requested_cache_dtype = cache_config.cache_dtype
++        # SM12x: one sparse kernel, reading fp8_ds_mla, behind FLASHMLA_SPARSE
++        # (see v1/attention/ops/sm12x_sparse_mla.py).
++        is_sm12x = (
++            current_platform.is_cuda()
++            and current_platform.is_device_capability_family(120)
++        )
++        if is_sm12x:
++            if requested_cache_dtype not in ("auto", "fp8", "fp8_ds_mla"):
++                raise ValueError(
++                    "GLM LoopLM on SM12x supports only --kv-cache-dtype "
++                    f"fp8_ds_mla, got {requested_cache_dtype!r}"
++                )
++            requested_cache_dtype = cache_config.cache_dtype = "fp8_ds_mla"
+         GlmMoeDsaForCausalLM.verify_and_update_config(vllm_config)
+ 
+         hf_config = vllm_config.model_config.hf_text_config
+@@ -269,6 +282,15 @@
+                 "--attention-backend",
+                 attention_config.backend.name,
+                 "Loop attention requires FLASHMLA_SPARSE or FLASHINFER_MLA_SPARSE",
++            )
++        if (
++            is_sm12x
++            and attention_config.backend is not AttentionBackendEnum.FLASHMLA_SPARSE
++        ):
++            reject(
++                "--attention-backend",
++                attention_config.backend.name,
++                "SM12x has two-bank kernels only behind FLASHMLA_SPARSE",
+             )
+         # Every token runs the sparse MQA path: the continuous FP8 KV scales
+         # (see GlmLoopAttention) are written and read only there.

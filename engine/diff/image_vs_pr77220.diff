@@ -1,0 +1,3542 @@
+Only in /Users/clawdbot/.openclaw/workspace/research/glm54_int4int8_1223/engine/image_src/vllm: _version.py
+diff -ru -x * /private/tmp/claude-501/s/606897311448/scratchpad/glm54_engine/vllm/vllm/distributed/kv_transfer/kv_connector/v1/base.py /Users/clawdbot/.openclaw/workspace/research/glm54_int4int8_1223/engine/image_src/vllm/distributed/kv_transfer/kv_connector/v1/base.py
+--- /private/tmp/claude-501/s/606897311448/scratchpad/glm54_engine/vllm/vllm/distributed/kv_transfer/kv_connector/v1/base.py	2026-12-23 11:52:01
++++ /Users/clawdbot/.openclaw/workspace/research/glm54_int4int8_1223/engine/image_src/vllm/distributed/kv_transfer/kv_connector/v1/base.py	2026-12-22 23:29:29
+@@ -618,6 +618,18 @@
+             return {}
+         return {self._cache_hit_source: num_external_tokens}
+ 
++    def get_known_external_hit_tokens(self, request: "Request") -> int | None:
++        """Best known number of prompt tokens loadable from the external KV
++        cache for this request, from a lookup that has already completed.
++
++        Non-blocking, O(1), and never starts new work: returns None when no
++        lookup result is known yet (lookup in flight or never submitted).
++        Used by the scheduler to estimate outstanding prefill work of
++        requests it has not sized yet (VLLM_PREFILL_LOAD_STATS). The default
++        implementation reports "unknown".
++        """
++        return None
++
+     @abstractmethod
+     def update_state_after_alloc(
+         self, request: "Request", blocks: "KVCacheBlocks", num_external_tokens: int
+@@ -741,6 +753,16 @@
+     def has_pending_block_frees(self) -> bool:
+         """Whether pending transfers can release blocks instead of preemption."""
+         return False
++
++    def prefetch_lookups(self, requests: Iterable["Request"]) -> None:
++        """Start external-hit lookups of the next waiting requests, so
++        ``get_num_new_matched_tokens`` finds them done."""
++        return
++
++    def take_finished_loads(self) -> set[str]:
++        """Async loads that landed, reported ahead of the step output that
++        also lists them in ``finished_recving``. Failed loads are not listed."""
++        return set()
+ 
+     def has_pending_push_work(self) -> bool:
+         """Return True if the connector has push-mode work that requires
+diff -ru -x * /private/tmp/claude-501/s/606897311448/scratchpad/glm54_engine/vllm/vllm/distributed/kv_transfer/kv_connector/v1/mooncake_store/connector.py /Users/clawdbot/.openclaw/workspace/research/glm54_int4int8_1223/engine/image_src/vllm/distributed/kv_transfer/kv_connector/v1/mooncake_store/connector.py
+--- /private/tmp/claude-501/s/606897311448/scratchpad/glm54_engine/vllm/vllm/distributed/kv_transfer/kv_connector/v1/mooncake_store/connector.py	2026-12-23 11:52:01
++++ /Users/clawdbot/.openclaw/workspace/research/glm54_int4int8_1223/engine/image_src/vllm/distributed/kv_transfer/kv_connector/v1/mooncake_store/connector.py	2026-12-22 23:29:29
+@@ -28,6 +28,7 @@
+ )
+ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
+     KVConnectorBase_V1,
++    KVConnectorHandshakeMetadata,
+     KVConnectorMetadata,
+     KVConnectorRole,
+     KVConnectorTransferResults,
+@@ -163,6 +164,7 @@
+     ) -> None:
+         from vllm.v1.core.single_type_kv_cache_manager import (
+             CrossAttentionManager,
++            FullAttentionManager,
+             MambaManager,
+         )
+ 
+@@ -183,7 +185,21 @@
+             ):
+                 unsupported.append(f"group {group_id}: Mamba without prefix caching")
+         pcp = vllm_config.parallel_config.prefill_context_parallel_size
+-        if len(store_group_ids) > 1 and pcp > 1:
++        groups = [kv_cache_config.kv_cache_groups[g] for g in store_group_ids]
++        if (
++            len(store_group_ids) > 1
++            and pcp > 1
++            # DCP gather pages full attention across the PCP ranks and keeps an
++            # unsharded group (a context-K/V-only draft window) whole on each.
++            and not (
++                vllm_config.parallel_config.dcp_gather
++                and all(
++                    issubclass(group.manager_cls, FullAttentionManager)
++                    or not group.dcp_sharded
++                    for group in groups
++                )
++            )
++        ):
+             unsupported.append(f"PCP > 1 (pcp={pcp}) with hybrid attention")
+         if unsupported:
+             raise ValueError(
+@@ -234,12 +250,16 @@
+         Closes the worker's MooncakeDistributedStore handle. A TransferEngine
+         the store created is released with that handle. An engine borrowed from
+         MooncakeConnector stays owned by that connector. Invoked from the
+-        engine's explicit shutdown path and as a backstop from `__del__`;
+-        a no-op on the scheduler role, which holds no store handle.
++        engine's explicit shutdown path and as a backstop from `__del__`.
++        On the scheduler role it only closes the TCP early-start sockets, if
++        any.
+         """
+         worker = getattr(self, "connector_worker", None)
+         if worker is not None:
+             worker.close()
++        scheduler = getattr(self, "connector_scheduler", None)
++        if scheduler is not None:
++            scheduler.close()
+ 
+     def __del__(self):
+         self.shutdown()
+@@ -273,10 +293,30 @@
+             request, blocks, num_external_tokens
+         )
+ 
++    def get_known_external_hit_tokens(self, request: Request) -> int | None:
++        if self.connector_scheduler is None:
++            return None
++        return self.connector_scheduler.get_known_external_hit_tokens(request)
++
++    def set_xfer_handshake_metadata(
++        self, metadata: dict[int, KVConnectorHandshakeMetadata]
++    ) -> None:
++        # The TP ranks' TCP early-start endpoints, when the engine spans hosts.
++        if self.connector_scheduler is not None:
++            self.connector_scheduler.set_early_start_peers(metadata)
++
+     def bind_gpu_block_pool(self, gpu_block_pool: BlockPool) -> None:
+         assert self.connector_scheduler is not None
+         self.connector_scheduler.bind_gpu_block_pool(gpu_block_pool)
+ 
++    def prefetch_lookups(self, requests: Iterable[Request]) -> None:
++        assert self.connector_scheduler is not None
++        self.connector_scheduler.prefetch_lookups(requests)
++
++    def take_finished_loads(self) -> set[str]:
++        assert self.connector_scheduler is not None
++        return self.connector_scheduler.take_finished_loads()
++
+     def has_pending_push_work(self) -> bool:
+         assert self.connector_scheduler is not None
+         return self.connector_scheduler.has_pending_push_work()
+@@ -380,6 +420,21 @@
+     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]):
+         assert self.connector_worker is not None
+         self.connector_worker.register_kv_caches(kv_caches)
++
++    def get_handshake_metadata(self) -> KVConnectorHandshakeMetadata | None:
++        # This rank's TCP early-start endpoint; None on one host.
++        if self.connector_worker is None:
++            return None
++        return self.connector_worker.get_handshake_metadata()
++
++    def bind_connector_metadata(self, connector_metadata: KVConnectorMetadata) -> None:
++        super().bind_connector_metadata(connector_metadata)
++        if self.connector_worker is not None:
++            assert isinstance(connector_metadata, MooncakeStoreConnectorMetadata)
++            # The model runner binds the metadata before every forward (and on
++            # steps without one), so tp_sharded_load blocks are complete on
++            # every TP rank before anything reads them.
++            self.connector_worker.exchange_sharded_loads(connector_metadata)
+ 
+     def unregister_kv_caches(self) -> None:
+         assert self.connector_worker is not None
+diff -ru -x * /private/tmp/claude-501/s/606897311448/scratchpad/glm54_engine/vllm/vllm/distributed/kv_transfer/kv_connector/v1/mooncake_store/coordinator.py /Users/clawdbot/.openclaw/workspace/research/glm54_int4int8_1223/engine/image_src/vllm/distributed/kv_transfer/kv_connector/v1/mooncake_store/coordinator.py
+--- /private/tmp/claude-501/s/606897311448/scratchpad/glm54_engine/vllm/vllm/distributed/kv_transfer/kv_connector/v1/mooncake_store/coordinator.py	2026-12-23 11:52:01
++++ /Users/clawdbot/.openclaw/workspace/research/glm54_int4int8_1223/engine/image_src/vllm/distributed/kv_transfer/kv_connector/v1/mooncake_store/coordinator.py	2026-12-22 23:29:29
+@@ -172,13 +172,19 @@
+         block_hashes: Sequence[BlockHash],
+         max_length: int,
+         cached_block_pool: ExternalCachedBlockPool,
++        num_request_tokens: int | None = None,
+     ) -> tuple[tuple[list[bool], ...], int]:
+         """Returns `(load_mask_per_group, hit_length)`. `mask[g][i]` is True iff
+         group `g` populates physical block `i` (e.g. SWA and Mamba tail-only);
+         recv-side callers skip False slots.
++
++        `num_request_tokens` is the request length, as core's
++        `get_computed_blocks` passes it: a DFlash drafter window needs blocks
++        only in `[L - window + 1, hit)`. Lookup and load must pass the same
++        value, or the load reads blocks the lookup never checked.
+         """
+         blocks_per_group, hit_length = self._find_hit_blocks(
+-            block_hashes, max_length, cached_block_pool
++            block_hashes, max_length, cached_block_pool, num_request_tokens
+         )
+         masks = tuple(
+             [blk is not cached_block_pool.null_block for blk in blocks]
+@@ -190,15 +196,17 @@
+         self,
+         block_hashes: Sequence[BlockHash],
+         token_len: int,
++        num_request_tokens: int | None = None,
+     ) -> tuple[list[bool], ...]:
+         """Per-group load masks: `mask[g][i]` is True iff group `g`'s
+         spec would populate physical block `i` at length `token_len`
+-        (e.g. SWA / Mamba tail-only).
++        (e.g. SWA / Mamba tail-only) for a request of `num_request_tokens`.
+         """
+         masks, _ = self.find_longest_cache_hit(
+             block_hashes,
+             token_len,
+             ExternalCachedBlockPool(self.hash_block_size),
++            num_request_tokens,
+         )
+         return masks
+ 
+@@ -299,6 +307,7 @@
+         block_hashes: Sequence[BlockHash],
+         max_length: int,
+         cached_block_pool: ExternalCachedBlockPool,
++        num_request_tokens: int | None = None,
+     ) -> tuple[tuple[list[KVCacheBlock], ...], int]:
+         """Converge registered managers' hits as in HybridKVCacheCoordinator."""
+         alignment_tokens = (
+@@ -306,6 +315,14 @@
+             if self.enable_partial_hash_hits
+             else self.lcm_block_size
+         )
++        if num_request_tokens is None:
++            # A caller that does not know the request length must not fall
++            # back to `max_length` (the hit being probed): a DFlash drafter
++            # window anchored at the hit moves when another group shortens the
++            # hit, so lookup and load disagree. The request's hashes cover it
++            # to within one hash block, which only asks for more blocks
++            # (as minimax-m3-pro-prod #1638).
++            num_request_tokens = len(block_hashes) * self.hash_block_size
+         if len(self.attention_groups) == 1:
+             manager_config, block_size, group_ids = self.attention_groups[0]
+             manager_cls = manager_config.manager_cls
+@@ -317,6 +334,7 @@
+                 block_size=block_size,
+                 manager_config=manager_config,
+                 alignment_tokens=alignment_tokens,
++                num_request_tokens=num_request_tokens,
+             )
+             num_groups = len(self.kv_cache_groups)
+             blocks_by_group: list[list[KVCacheBlock]] = [[] for _ in range(num_groups)]
+@@ -350,6 +368,7 @@
+                     block_size=block_size,
+                     manager_config=manager_config,
+                     alignment_tokens=alignment_tokens,
++                    num_request_tokens=num_request_tokens,
+                 )
+                 curr_hit_length = _new_hit_length
+                 for gid, blocks in zip(group_ids, hit_blocks, strict=True):
+diff -ru -x * /private/tmp/claude-501/s/606897311448/scratchpad/glm54_engine/vllm/vllm/distributed/kv_transfer/kv_connector/v1/mooncake_store/data.py /Users/clawdbot/.openclaw/workspace/research/glm54_int4int8_1223/engine/image_src/vllm/distributed/kv_transfer/kv_connector/v1/mooncake_store/data.py
+--- /private/tmp/claude-501/s/606897311448/scratchpad/glm54_engine/vllm/vllm/distributed/kv_transfer/kv_connector/v1/mooncake_store/data.py	2026-12-23 11:52:01
++++ /Users/clawdbot/.openclaw/workspace/research/glm54_int4int8_1223/engine/image_src/vllm/distributed/kv_transfer/kv_connector/v1/mooncake_store/data.py	2026-12-22 23:29:29
+@@ -227,6 +227,11 @@
+     can_load: bool
+     token_len: int = 0
+     tail_key_boundaries: tuple[TailKeyBoundary, ...] = ()
++    # Identifies one load attempt when early start may deliver it twice (by
++    # push and in the step metadata); -1 when only the metadata carries it.
++    load_seq: int = -1
++    # Request length the lookup computed the hit for; the load masks use it too.
++    num_request_tokens: int | None = None
+ 
+ 
+ @dataclass(slots=True)
+@@ -428,6 +433,9 @@
+         self.requests: list[ReqMeta] = []
+         self.unfinished_request_ids = unfinished_request_ids
+         self.preempted_req_ids = preempted_req_ids
++        # tp_sharded_load: loads complete on every rank whose blocks the TP
++        # ranks exchange before this step's forward. Same order on all ranks.
++        self.tp_exchange_req_ids: list[str] = []
+ 
+     def add_request(self, req_meta: ReqMeta) -> None:
+         self.requests.append(req_meta)
+Only in /Users/clawdbot/.openclaw/workspace/research/glm54_int4int8_1223/engine/image_src/vllm/distributed/kv_transfer/kv_connector/v1/mooncake_store: early_start_tcp.py
+diff -ru -x * /private/tmp/claude-501/s/606897311448/scratchpad/glm54_engine/vllm/vllm/distributed/kv_transfer/kv_connector/v1/mooncake_store/layout.py /Users/clawdbot/.openclaw/workspace/research/glm54_int4int8_1223/engine/image_src/vllm/distributed/kv_transfer/kv_connector/v1/mooncake_store/layout.py
+--- /private/tmp/claude-501/s/606897311448/scratchpad/glm54_engine/vllm/vllm/distributed/kv_transfer/kv_connector/v1/mooncake_store/layout.py	2026-12-23 11:52:01
++++ /Users/clawdbot/.openclaw/workspace/research/glm54_int4int8_1223/engine/image_src/vllm/distributed/kv_transfer/kv_connector/v1/mooncake_store/layout.py	2026-12-22 23:29:29
+@@ -123,6 +123,24 @@
+ RankNamespace = tuple[int, int, int, int]
+ 
+ 
++def make_block_view(
++    storage: torch.UntypedStorage,
++    device: torch.device,
++    offset: int,
++    num_blocks: int,
++    block_stride: int,
++    block_len: int,
++) -> torch.Tensor:
++    """A `(num_blocks, block_len)` uint8 view of one registered KV region."""
++    end = offset + (num_blocks - 1) * block_stride + block_len
++    assert offset >= 0 and end <= storage.nbytes(), (
++        f"KV region [{offset}, {end}) exceeds its storage of {storage.nbytes()} bytes"
++    )
++    view = torch.empty(0, dtype=torch.uint8, device=device)
++    view.set_(storage, offset, (num_blocks, block_len), (block_stride, 1))
++    return view
++
++
+ class StoreLayout:
+     """Store payload layout for one KV-cache group on one local TP rank."""
+ 
+@@ -188,6 +206,10 @@
+         # byte of the group's data, skipping e.g. the padding of a Mamba state
+         # up to the attention page size.
+         self.block_len: list[int] = []
++        # (storage, byte offset, device) of each region, for block_views().
++        # Empty when the regions were set from raw addresses.
++        self._region_sources: list[tuple[torch.UntypedStorage, int, torch.device]] = []
++        self._num_blocks = 0
+ 
+     @property
+     def local_shard_ids(self) -> tuple[StoreShardId, ...]:
+@@ -214,6 +236,7 @@
+ 
+     def set_kv_caches_base_addr(self, base_addrs: list[int]) -> None:
+         self.kv_caches_base_addr = base_addrs
++        self._region_sources = []
+ 
+     def set_block_len(self, block_lens: list[int]) -> None:
+         self.block_stride = block_lens
+@@ -229,6 +252,10 @@
+         base_addrs: list[int] = []
+         block_strides: list[int] = []
+         block_lens: list[int] = []
++        region_sources: list[tuple[torch.UntypedStorage, int, torch.device]] = []
++        storage: torch.UntypedStorage | None = None
++        storage_addr = 0
++        device = torch.device("cpu")
+ 
+         def add_region(addr: int, block_stride: int, block_len: int) -> None:
+             assert 0 < block_len <= block_stride
+@@ -238,6 +265,8 @@
+                 base_addrs.append(addr)
+                 block_strides.append(block_stride)
+                 block_lens.append(block_len)
++                assert storage is not None
++                region_sources.append((storage, addr - storage_addr, device))
+             else:
+                 # Several views can share a region (e.g. the layers of a
+                 # block-outermost buffer); keep the bytes up to the last one.
+@@ -248,6 +277,7 @@
+             storage = cache.untyped_storage()
+             storage_addr = storage.data_ptr()
+             storage_len = storage.nbytes()
++            device = cache.device
+             # Up to the last byte of this layer's block: a grouped manager
+             # block can be compact yet gapped by kernel-block tail padding.
+             block = cache[0]
+@@ -285,6 +315,21 @@
+         self.kv_caches_base_addr = base_addrs
+         self.block_stride = block_strides
+         self.block_len = block_lens
++        self._region_sources = region_sources
++        self._num_blocks = num_blocks
++
++    def block_views(self) -> list[torch.Tensor]:
++        """One `(num_blocks, block_len)` uint8 view per region, over the bytes
++        the Store reads and writes; empty if the regions came from raw
++        addresses rather than register_kv_caches."""
++        if len(self._region_sources) != len(self.kv_caches_base_addr):
++            return []
++        return [
++            make_block_view(storage, device, offset, self._num_blocks, stride, length)
++            for (storage, offset, device), stride, length in zip(
++                self._region_sources, self.block_stride, self.block_len, strict=True
++            )
++        ]
+ 
+     def prepare_values(
+         self,
+diff -ru -x * /private/tmp/claude-501/s/606897311448/scratchpad/glm54_engine/vllm/vllm/distributed/kv_transfer/kv_connector/v1/mooncake_store/scheduler.py /Users/clawdbot/.openclaw/workspace/research/glm54_int4int8_1223/engine/image_src/vllm/distributed/kv_transfer/kv_connector/v1/mooncake_store/scheduler.py
+--- /private/tmp/claude-501/s/606897311448/scratchpad/glm54_engine/vllm/vllm/distributed/kv_transfer/kv_connector/v1/mooncake_store/scheduler.py	2026-12-23 11:52:01
++++ /Users/clawdbot/.openclaw/workspace/research/glm54_int4int8_1223/engine/image_src/vllm/distributed/kv_transfer/kv_connector/v1/mooncake_store/scheduler.py	2026-12-22 23:29:29
+@@ -5,10 +5,19 @@
+ # (vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/).
+ """Scheduler-side logic for MooncakeStoreConnector."""
+ 
+-from collections.abc import Sequence
++import contextlib
++import time
++from collections.abc import Iterable, Mapping, Sequence
++from dataclasses import dataclass, field
+ 
++import msgspec
++import zmq
++
+ from vllm.config import VllmConfig
+ from vllm.distributed.kv_transfer.kv_connector.utils import get_max_offload_tokens
++from vllm.distributed.kv_transfer.kv_connector.v1.base import (
++    KVConnectorHandshakeMetadata,
++)
+ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.coordinator import (
+     MooncakeStoreCoordinator,
+ )
+@@ -20,11 +29,25 @@
+     ReqMeta,
+     RequestTracker,
+ )
++from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.early_start_tcp import (  # noqa: E501
++    MooncakeStoreHandshakeMetadata,
++    TcpEarlyStartLinks,
++)
++from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.tp_sharded_load import (  # noqa: E501
++    ShardedLoadTracker,
++)
+ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.worker import (  # noqa: E501
++    EARLY_LOAD_DONE,
++    EARLY_LOAD_READY,
+     LookupKeyClient,
++    _bounded_push_socket,
++    early_start_disabled_reason,
++    early_start_transport,
++    get_zmq_rpc_path_lookup,
+ )
+ from vllm.logger import init_logger
+ from vllm.utils.math_utils import cdiv
++from vllm.utils.network_utils import get_ip, make_zmq_socket
+ from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
+ from vllm.v1.core.block_pool import BlockPool
+ from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+@@ -113,6 +136,24 @@
+     return puts
+ 
+ 
++# Early-start reports, as sent by MooncakeStoreWorker.
++_EarlyLoadReport = tuple[str, int, str, int]
++# At startup, how long to wait for every TP rank to answer the TCP greeting
++# (they answer within milliseconds) before serving without early start; the
++# ranks that answer later still turn it on.
++_TCP_READY_WAIT_S = 5.0
++
++
++@dataclass
++class _EarlyLoad:
++    """An early-start load pushed to the workers, until all have reported."""
++
++    load_seq: int
++    pushed_at: float
++    done_ranks: set[int] = field(default_factory=set)
++    warned: bool = False
++
++
+ class MooncakeStoreScheduler:
+     """Scheduler-side component for MooncakeStoreConnector."""
+ 
+@@ -198,6 +239,140 @@
+         self._finished_partial_tail_metas: dict[str, ReqMeta] = {}
+         self._finished_lookahead_metas: dict[str, ReqMeta] = {}
+ 
++        # Early-start loads: send an async load to the workers once its blocks
++        # are allocated, and hear back when it lands, not a step or two later.
++        # The step metadata carries the load too and stays authoritative: a
++        # push or report that never arrives only loses the early start.
++        self._load_push: list[zmq.Socket] = []
++        self._load_done: zmq.Socket | None = None
++        # Ranks whose ingress is bound; pushes start once all of them are.
++        self._early_ready_ranks: set[int] = set()
++        self._early_loads: dict[str, _EarlyLoad] = {}
++        self._early_done: set[str] = set()
++        self._next_load_seq = 0
++        self._early_start_since = time.monotonic()
++        self._early_start_not_ready_warned = False
++        self._early_load_warn_s = float(
++            kvc_extra_config.get("load_early_start_warn_s", 60.0)
++        )
++        self._next_overdue_check = 0.0
++        # The engine spans hosts: the same pushes and reports go over TCP,
++        # connected once the ranks' endpoints arrive in the KV-connector
++        # handshake (set_early_start_peers).
++        self._early_tcp: TcpEarlyStartLinks | None = None
++        self._early_tcp_announced = False
++        self._num_rejected_reports = 0
++        early_start_off = early_start_disabled_reason(vllm_config)
++        if early_start_off is None and early_start_transport(vllm_config) == "tcp":
++            self._start_tcp_early_start()
++        elif early_start_off is None:
++            ctx = zmq.Context()
++            path = get_zmq_rpc_path_lookup(vllm_config)
++            self._load_done = make_zmq_socket(
++                ctx, f"{path}_load_done", zmq.PULL, bind=True
++            )
++            self._load_push = [
++                _bounded_push_socket(ctx, f"{path}_load_{rank}")
++                for rank in range(self._num_workers)
++            ]
++        elif kvc_extra_config.get("load_early_start", True) and (
++            getattr(vllm_config.parallel_config, "nnodes_within_dp", 1) > 1
++        ):
++            logger.warning(
++                "Mooncake early-start loads are off: %s. Loads complete "
++                "through the step output.",
++                early_start_off,
++            )
++
++        # tp_sharded_load: loads complete on every rank, waiting for the
++        # workers to exchange their blocks over the TP group.
++        self._tp_sharded: ShardedLoadTracker | None = None
++        if (
++            kvc_extra_config.get("tp_sharded_load", False)
++            and vllm_config.parallel_config.tensor_parallel_size > 1
++        ):
++            self._tp_sharded = ShardedLoadTracker()
++
++    def _start_tcp_early_start(self) -> None:
++        host = get_ip()
++        try:
++            self._early_tcp = TcpEarlyStartLinks(host)
++        except Exception:
++            logger.exception(
++                "Mooncake early-start loads are off: cannot listen on %s for "
++                "TCP reports. Loads complete through the step output.",
++                host,
++            )
++            return
++        logger.info(
++            "Mooncake early-start loads run over TCP (the engine spans hosts): "
++            "reports at %s; waiting for the endpoints of %d TP ranks",
++            self._early_tcp.report_endpoint,
++            self._num_workers,
++        )
++
++    def set_early_start_peers(
++        self, metadata: Mapping[int, KVConnectorHandshakeMetadata]
++    ) -> None:
++        """Connect the TCP early-start channel to every TP rank.
++
++        Called with the KV-connector handshake of every rank once the KV
++        caches are registered, and again after a wake-up, which changes
++        nothing unless a rank's endpoint did. Without TCP early start, a
++        no-op.
++        """
++        links = self._early_tcp
++        if links is None:
++            return
++        peers = {
++            rank: handshake
++            for rank, handshake in metadata.items()
++            if isinstance(handshake, MooncakeStoreHandshakeMetadata)
++        }
++        missing = sorted(set(range(self._num_workers)) - set(peers))
++        if missing:
++            logger.warning(
++                "Mooncake early-start over TCP: TP ranks %s sent no endpoint, "
++                "so early start stays off. Loads complete through the step "
++                "output.",
++                missing,
++            )
++        changed = links.connect(peers)
++        if not changed:
++            return
++        # A rank greeted again must answer again.
++        self._early_ready_ranks -= set(changed)
++        self._early_tcp_announced = False
++        self._early_start_since = time.monotonic()
++        self._early_start_not_ready_warned = False
++        logger.info(
++            "Mooncake early-start over TCP: greeted TP ranks %s",
++            changed,
++        )
++        # Every rank answers within milliseconds, so the startup log tells
++        # whether early start is on before the first request.
++        deadline = time.monotonic() + _TCP_READY_WAIT_S
++        while len(self._early_ready_ranks) < self._num_workers:
++            left_ms = int((deadline - time.monotonic()) * 1000)
++            if left_ms <= 0:
++                break
++            if links.wait_for_reports(left_ms):
++                self._poll_early_reports()
++        if len(self._early_ready_ranks) < self._num_workers:
++            logger.warning(
++                "Mooncake early-start over TCP: TP ranks %s did not answer "
++                "within %.0f s; early start stays off until they do. Loads "
++                "complete through the step output.",
++                sorted(set(range(self._num_workers)) - self._early_ready_ranks),
++                _TCP_READY_WAIT_S,
++            )
++
++    def close(self) -> None:
++        """Close the TCP early-start sockets, if any."""
++        links, self._early_tcp = getattr(self, "_early_tcp", None), None
++        if links is not None:
++            links.close()
++
+     def bind_gpu_block_pool(self, gpu_block_pool: BlockPool) -> None:
+         self._gpu_block_pool = gpu_block_pool
+ 
+@@ -223,6 +398,13 @@
+             request.request_id, request.num_tokens, request.block_hashes
+         )
+ 
++    def get_known_external_hit_tokens(self, request: Request) -> int | None:
++        """Last completed lookup's hit length for this request, or None if no
++        lookup result is known (VLLM_PREFILL_LOAD_STATS estimate input)."""
++        if not self.enable_lookup:
++            return None
++        return self.client.known_hit_length(request.request_id)
++
+     def get_num_new_matched_tokens(
+         self,
+         request: Request,
+@@ -271,10 +453,159 @@
+             kvpool_cached_tokens=num_external_hit_tokens,
+             can_load=False,
+             tail_key_boundaries=lookup_result.tail_key_boundaries,
++            num_request_tokens=request.num_tokens,
+         )
+ 
+         return need_to_allocate, self.load_async
+ 
++    def prefetch_lookups(self, requests: Iterable[Request]) -> None:
++        """Start the async lookups of the next waiting requests.
++
++        A non-blocking `lookup` starts the lookup unless a fresh one is kept
++        (same token count and hash chain, within `lookup_prefetch_ttl_s`), and
++        keeps its result for the request's own `get_num_new_matched_tokens`.
++        """
++        if not (self.enable_lookup and self.lookup_async):
++            return
++        align = self._lookup_align()
++        for request in requests:
++            if request.num_tokens >= align and request.block_hashes:
++                self.client.lookup(
++                    request.request_id,
++                    request.num_tokens,
++                    request.block_hashes,
++                    non_block=True,
++                )
++
++    def take_finished_loads(self) -> set[str]:
++        """Early-start loads that every worker reported landed."""
++        self._poll_early_reports()
++        self._warn_overdue_early_loads()
++        done, self._early_done = self._early_done, set()
++        if self._tp_sharded is not None:
++            for req_id in done:
++                self._tp_sharded.early_finished(req_id)
++        return done
++
++    def _poll_early_reports(self) -> None:
++        if self._early_tcp is not None:
++            self._poll_tcp_early_reports(self._early_tcp)
++            return
++        while self._load_done is not None:
++            try:
++                msg = self._load_done.recv(zmq.NOBLOCK)
++            except zmq.Again:
++                break
++            self._handle_early_report(msg)
++
++    def _poll_tcp_early_reports(self, links: TcpEarlyStartLinks) -> None:
++        for frames in links.recv_reports():
++            if frames is None:
++                logger.warning("Dropping malformed Mooncake early-start report")
++                continue
++            token, msg = frames
++            self._handle_early_report(msg, links, token)
++        if (
++            not self._early_tcp_announced
++            and len(self._early_ready_ranks) == self._num_workers
++        ):
++            self._early_tcp_announced = True
++            logger.info(
++                "Mooncake early-start loads are on over TCP: all %d TP ranks "
++                "are ready (reports at %s)",
++                self._num_workers,
++                links.report_endpoint,
++            )
++
++    def _handle_early_report(
++        self,
++        msg: bytes,
++        links: TcpEarlyStartLinks | None = None,
++        token: bytes = b"",
++    ) -> None:
++        """Apply one report; over TCP, `token` must be the claimed rank's."""
++        try:
++            kind, rank, req_id, load_seq = msgspec.msgpack.decode(
++                msg, type=_EarlyLoadReport
++            )
++        except msgspec.DecodeError:
++            logger.warning("Dropping malformed Mooncake early-start report")
++            return
++        if links is not None and not links.authentic(rank, token):
++            self._num_rejected_reports += 1
++            if self._num_rejected_reports == 1:
++                logger.warning(
++                    "Dropping a Mooncake early-start report that claims TP "
++                    "rank %d without its token (logged once)",
++                    rank,
++                )
++            return
++        if kind == EARLY_LOAD_READY:
++            self._early_ready_ranks.add(rank)
++            return
++        early_load = self._early_loads.get(req_id)
++        if kind != EARLY_LOAD_DONE or early_load is None:
++            return
++        if early_load.load_seq != load_seq:
++            return  # A report of an earlier load of this request.
++        early_load.done_ranks.add(rank)
++        if len(early_load.done_ranks) == self._num_workers:
++            del self._early_loads[req_id]
++            self._early_done.add(req_id)
++
++    def _early_start_ready(self) -> bool:
++        """Whether every worker's ingress is up, so a push reaches them all."""
++        if len(self._early_ready_ranks) == self._num_workers:
++            return True
++        if (
++            not self._early_start_not_ready_warned
++            and time.monotonic() - self._early_start_since > self._early_load_warn_s
++        ):
++            self._early_start_not_ready_warned = True
++            missing = sorted(set(range(self._num_workers)) - self._early_ready_ranks)
++            if self._early_tcp is not None:
++                logger.warning(
++                    "Mooncake early-start loads stay off: TP ranks %s never "
++                    "reported ready over TCP (reports at %s; check TCP between "
++                    "the engine's hosts). Loads complete through the step "
++                    "output.",
++                    missing,
++                    self._early_tcp.report_endpoint,
++                )
++            else:
++                logger.warning(
++                    "Mooncake early-start loads stay off: TP ranks %s never "
++                    "reported ready on this host (do they run on another "
++                    "host?). Loads complete through the step output.",
++                    missing,
++                )
++        return False
++
++    def _warn_overdue_early_loads(self) -> None:
++        """Name the ranks an early-start load still waits for.
++
++        The load itself still completes, or fails under
++        kv_load_failure_policy, through the step output; this flags a rank
++        whose transfer is stuck or whose reports are lost.
++        """
++        now = time.monotonic()
++        if not self._early_loads or now < self._next_overdue_check:
++            return
++        self._next_overdue_check = now + 1.0
++        for req_id, early_load in self._early_loads.items():
++            waited = now - early_load.pushed_at
++            if early_load.warned or waited < self._early_load_warn_s:
++                continue
++            early_load.warned = True
++            missing = sorted(set(range(self._num_workers)) - early_load.done_ranks)
++            logger.warning(
++                "Mooncake early-start load of request %s is not reported by TP "
++                "ranks %s after %.0f s",
++                req_id,
++                missing,
++                waited,
++            )
++
+     def update_state_after_alloc(
+         self,
+         request: Request,
+@@ -313,7 +644,33 @@
+             f" for request {request.request_id}"
+         )
+ 
+-        self.load_specs[request.request_id].can_load = True
++        load_spec = self.load_specs[request.request_id]
++        load_spec.can_load = True
++        if self._tp_sharded is not None:
++            self._tp_sharded.load_started(request.request_id)
++        # A reload drops what is left of an earlier attempt's early start.
++        self._early_loads.pop(request.request_id, None)
++        if self._load_push or self._early_tcp is not None:
++            self._poll_early_reports()
++            if not self._early_start_ready():
++                return
++            # The load stays in load_specs: build_connector_meta also sends
++            # it in this step's metadata, and each worker runs the first copy
++            # of (request id, load_seq) it receives.
++            load_spec.load_seq = self._next_load_seq
++            self._next_load_seq += 1
++            payload = msgspec.msgpack.encode(
++                (request.request_id, local_block_ids, request.block_hashes, load_spec)
++            )
++            if self._early_tcp is not None:
++                self._early_tcp.push(payload)
++            for sock in self._load_push:
++                # A full queue drops the push; that rank runs the metadata copy.
++                with contextlib.suppress(zmq.Again):
++                    sock.send(payload, zmq.NOBLOCK, copy=False)
++            self._early_loads[request.request_id] = _EarlyLoad(
++                load_spec.load_seq, time.monotonic()
++            )
+ 
+     def build_connector_meta(
+         self, scheduler_output: SchedulerOutput
+@@ -323,6 +680,11 @@
+         can_process_cached = not is_consumer or self.save_decode_cache
+ 
+         for finished_req_id in scheduler_output.finished_req_ids:
++            # The finished request's lookup is discarded in request_finished.
++            self._early_loads.pop(finished_req_id, None)
++            self._early_done.discard(finished_req_id)
++            if self._tp_sharded is not None:
++                self._tp_sharded.drop(finished_req_id)
+             self.load_specs.pop(finished_req_id, None)
+             self._request_trackers.pop(finished_req_id, None)
+             self._unfinished_requests.pop(finished_req_id, None)
+@@ -338,11 +700,21 @@
+             self.load_specs.pop(req_id, None)
+             self._request_trackers.pop(req_id, None)
+             self._unfinished_requests.pop(req_id, None)
++            if self._tp_sharded is not None:
++                self._tp_sharded.drop(req_id)
+ 
+         meta = MooncakeStoreConnectorMetadata(
+             self._unfinished_request_ids,
+             preempted_ids,
+         )
++        if self._tp_sharded is not None:
++            # Before the first forward that may read the loaded blocks: the
++            # engine moves a load to its request only from this step on.
++            meta.tp_exchange_req_ids = [
++                req_id
++                for req_id in self._tp_sharded.take_ready()
++                if req_id not in preempted_ids
++            ]
+ 
+         # Handle new requests
+         for request in scheduler_output.scheduled_new_reqs:
+@@ -783,6 +1155,14 @@
+         self._load_failed_req_ids |= (
+             connector_output.failed_recving & self._unfinished_request_ids
+         )
++        finished_recving = connector_output.finished_recving or ()
++        for req_id in finished_recving:
++            # Done one way or the other; nothing left to wait for early.
++            self._early_loads.pop(req_id, None)
++        if self._tp_sharded is not None:
++            self._tp_sharded.step_finished(
++                finished_recving, connector_output.failed_recving
++            )
+ 
+         meta = connector_output.kv_connector_worker_meta
+         if not isinstance(meta, MooncakeStoreWorkerMetadata):
+Only in /Users/clawdbot/.openclaw/workspace/research/glm54_int4int8_1223/engine/image_src/vllm/distributed/kv_transfer/kv_connector/v1/mooncake_store: tp_sharded_load.py
+diff -ru -x * /private/tmp/claude-501/s/606897311448/scratchpad/glm54_engine/vllm/vllm/distributed/kv_transfer/kv_connector/v1/mooncake_store/worker.py /Users/clawdbot/.openclaw/workspace/research/glm54_int4int8_1223/engine/image_src/vllm/distributed/kv_transfer/kv_connector/v1/mooncake_store/worker.py
+--- /private/tmp/claude-501/s/606897311448/scratchpad/glm54_engine/vllm/vllm/distributed/kv_transfer/kv_connector/v1/mooncake_store/worker.py	2026-12-23 11:52:01
++++ /Users/clawdbot/.openclaw/workspace/research/glm54_int4int8_1223/engine/image_src/vllm/distributed/kv_transfer/kv_connector/v1/mooncake_store/worker.py	2026-12-22 23:29:29
+@@ -18,12 +18,14 @@
+ import socket
+ import threading
+ import time
++from collections import OrderedDict
+ from collections.abc import Callable, Sequence
+ from concurrent.futures import Future, ThreadPoolExecutor
+ from contextlib import AbstractContextManager
+ from dataclasses import dataclass, replace
+ from typing import Any, Literal, TypeVar, cast
+ 
++import msgspec
+ import torch
+ import zmq
+ 
+@@ -54,12 +56,17 @@
+ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.data import (  # noqa: E501
+     BlobBlockHashes,
+     ChunkedTokenDatabase,
++    LoadSpec,
+     MooncakeLookupResult,
+     MooncakeStoreConnectorMetadata,
+     MooncakeStoreWorkerMetadata,
+     ReqMeta,
+     TailKeyBoundary,
+ )
++from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.early_start_tcp import (  # noqa: E501
++    MooncakeStoreHandshakeMetadata,
++    TcpEarlyLoadIngress,
++)
+ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.layout import (  # noqa: E501
+     ATTENTION_STORE_LAYOUTS,
+     AttentionStoreLayout,
+@@ -86,6 +93,15 @@
+ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.store_service import (
+     MooncakeStoreService,
+ )
++from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.tp_sharded_load import (  # noqa: E501
++    DEFAULT_TP_SHARDED_LOAD_EXCHANGE_MB,
++    AllGatherFn,
++    ShardedLoadPlan,
++    ShardedLoadPlans,
++    exchange_sharded_blocks,
++    shard_owner,
++    tp_group_all_gather,
++)
+ from vllm.distributed.mooncake_store import MooncakeStoreConfig, setup_mooncake_store
+ from vllm.logger import init_logger
+ from vllm.utils.math_utils import cdiv
+@@ -269,6 +285,10 @@
+ # Mirrors FileStorageConfig::local_buffer_size in Mooncake C++.
+ DEFAULT_MOONCAKE_DISK_STAGING_BUFFER_BYTES = 1280 * 1024 * 1024
+ 
++# A kept lookup result is redone after half the store's default read lease
++# (10 s), so a hit is still leased when its load starts.
++_LOOKUP_RESULT_MAX_AGE_S = 5.0
++
+ # Mirrors DirectIO alignment in Mooncake's AllocateBatch.
+ _DIRECT_IO_ALIGNMENT = 4096
+ _DIRECT_IO_PADDING_BYTES = 2 * _DIRECT_IO_ALIGNMENT
+@@ -1242,7 +1262,19 @@
+         record_operation: Callable[..., None] | None = None,
+         group_participates: Sequence[bool] | None = None,
+         is_hma_required: bool = False,
++        tp_size: int = 1,
++        sharded_group_ids: frozenset[int] = frozenset(),
++        sharded_plans: ShardedLoadPlans | None = None,
+     ):
++        # Set by MooncakeStoreWorker for early-start loads: (req_id, load_seq).
++        self.report_load_done: Callable[[str, int], None] | None = None
++        self._load_failed = False
++        # tp_sharded_load: groups whose blocks this rank GETs only when it
++        # owns them, and where the plan of each load is recorded.
++        self.tp_size = tp_size
++        self.sharded_group_ids = sharded_group_ids
++        self.sharded_plans = sharded_plans
++        self._sharded_block_ids: list[int] = []
+         super().__init__(
+             store_service.store,
+             token_databases,
+@@ -1291,6 +1323,7 @@
+         return failed
+ 
+     def _report_load_error(self, req_id: str, block_ids: list[int]) -> None:
++        self._load_failed = True
+         # Request-level failure survives cross-rank aggregation until every
+         # transfer is drained, including layouts with globally unique block IDs.
+         self.set_failed_request(req_id)
+@@ -1304,6 +1337,8 @@
+         return invalid_block_ids
+ 
+     def _handle_request(self, req_meta: ReqMeta):
++        self._load_failed = False
++        self._sharded_block_ids = []
+         try:
+             self._load_request(req_meta)
+         except Exception:
+@@ -1318,6 +1353,24 @@
+             )
+             logger.exception("Mooncake load failed for request %s", req_meta.req_id)
+         finally:
++            if self._load_failed and self._sharded_block_ids:
++                # The peers skipped the blocks this rank owns, so a failure
++                # anywhere leaves every block of the load unfilled on some
++                # rank; no exchange runs for a failed load.
++                self._report_load_error(req_meta.req_id, self._sharded_block_ids)
++            load_seq = req_meta.load_spec.load_seq if req_meta.load_spec else -1
++            if (
++                self.report_load_done is not None
++                and not self._load_failed
++                and load_seq >= 0
++            ):
++                try:
++                    self.report_load_done(req_meta.req_id, load_seq)
++                except Exception:
++                    # The step output still reports the load.
++                    logger.exception(
++                        "Early load report failed for request %s", req_meta.req_id
++                    )
+             self.set_finished_request(req_meta.req_id)
+             self.request_queue.task_done()
+ 
+@@ -1332,7 +1385,11 @@
+ 
+         # Skip chunks the consumer's per-group spec wouldn't populate
+         # locally (e.g. SWA pre-window) even if the producer stored them.
+-        load_mask_per_group = self.coord.load_mask(req_meta.block_hashes, token_len)
++        load_mask_per_group = self.coord.load_mask(
++            req_meta.block_hashes,
++            token_len,
++            req_meta.load_spec.num_request_tokens,  # type: ignore[union-attr]
++        )
+         tail_key_boundaries = {
+             boundary.group_id: boundary.num_tokens
+             for boundary in (
+@@ -1344,10 +1401,12 @@
+         size_list: list[list[int]] = []
+         key_list: list[str] = []
+         block_id_list: list[int] = []
++        plan = ShardedLoadPlan() if self.sharded_plans is not None else None
+         for g_idx, db in enumerate(self.token_databases):
+             if not self.group_participates[g_idx]:
+                 continue
+             mask = load_mask_per_group[g_idx]
++            sharded = plan is not None and g_idx in self.sharded_group_ids
+             chunks: list[tuple[int, int]] = []
+             store_shard_ids: list[StoreShardId] = []
+             for start, end, block_hash in db.process_tokens(
+@@ -1358,6 +1417,12 @@
+                 block_index = start // db.store_layout.block_size
+                 if block_index >= len(mask) or not mask[block_index]:
+                     continue
++                if sharded:
++                    assert plan is not None
++                    owner = shard_owner(block_index, g_idx, self.tp_size)
++                    plan.add(g_idx, req_meta.block_ids[g_idx][block_index], owner)
++                    if owner != self.tp_rank:
++                        continue
+                 boundary_tokens = (
+                     tail_key_boundaries.get(g_idx) if end == token_len else None
+                 )
+@@ -1378,6 +1443,13 @@
+             size_list.extend(g_sizes)
+             block_id_list.extend(g_block_ids)
+ 
++        if plan is not None:
++            assert self.sharded_plans is not None
++            # Before any GET: the exchange can run as soon as every rank
++            # reports this load, and a failure must invalidate all of it.
++            self.sharded_plans.record(req_id, plan)
++            self._sharded_block_ids = plan.all_block_ids()
++
+         if not key_list:
+             return
+ 
+@@ -1742,6 +1814,36 @@
+         # Pool of load-receive threads
+         self.kv_recv_threads: list[KVCacheStoreRecvingThread] = []
+         self.num_recv_threads = max(1, envs.VLLM_MOONCAKE_LOAD_RECV_THREADS)
++        # Early-start loads (see MooncakeStoreScheduler): take async loads from
++        # the scheduler as they are admitted and report each one that lands.
++        # The step metadata carries every such load as well, so a lost push
++        # or report only costs the early start, never the load.
++        self._report_load_done: Callable[[str, int], None] | None = None
++        self._claimed_loads = ClaimedEarlyLoads()
++        # Set when the engine spans hosts: the ingress is a TCP socket, whose
++        # endpoint reaches the scheduler in the KV-connector handshake.
++        self._early_tcp_ingress: TcpEarlyLoadIngress | None = None
++        if early_start_disabled_reason(vllm_config) is None:
++            if early_start_transport(vllm_config) == "tcp":
++                self._start_tcp_early_load_ingress()
++            else:
++                self._start_early_load_ingress(vllm_config)
++        # tp_sharded_load: each TP rank GETs 1/tp_size of a TP-replicated
++        # group's blocks and the ranks all-gather the rest. Groups are chosen
++        # in register_kv_caches, once the cache regions are known.
++        self._tp_sharded_load = bool(extra_config.get("tp_sharded_load", False))
++        self._tp_exchange_bytes = (
++            int(
++                extra_config.get(
++                    "tp_sharded_load_exchange_mb",
++                    DEFAULT_TP_SHARDED_LOAD_EXCHANGE_MB,
++                )
++            )
++            << 20
++        )
++        self._sharded_group_views: dict[int, list[torch.Tensor]] = {}
++        self._sharded_plans: ShardedLoadPlans | None = None
++        self._tp_all_gather: AllGatherFn | None = None
+         # Device KV regions (addr -> len) registered with the store.
+         self._device_regions: dict[int, int] = {}
+         # Device regions unregistered for sleep and not yet registered again.
+@@ -1776,6 +1878,7 @@
+         self._group_tp_replication_factors = (
+             self._compute_group_tp_replication_factors()
+         )
++        self._group_put_steps = self._compute_group_put_steps()
+         self.store_tp_size, store_namespace, store_group_plans = (
+             self._select_store_layout(extra_config)
+         )
+@@ -1799,6 +1902,211 @@
+                 self._record_kv_connector_operation,
+             )
+ 
++    def _start_early_load_ingress(self, vllm_config: VllmConfig) -> None:
++        path = get_zmq_rpc_path_lookup(vllm_config)
++        ctx = zmq.Context()  # type: ignore[attr-defined]
++        ingress = make_zmq_socket(
++            ctx, f"{path}_load_{self.tp_rank}", zmq.PULL, bind=True
++        )
++        done = _bounded_push_socket(ctx, f"{path}_load_done")
++        done_lock = threading.Lock()
++        tp_rank = self.tp_rank
++        dropped = False
++
++        def send(kind: str, req_id: str, load_seq: int) -> None:
++            nonlocal dropped
++            msg = msgspec.msgpack.encode((kind, tp_rank, req_id, load_seq))
++            with done_lock:
++                try:
++                    done.send(msg, zmq.NOBLOCK)
++                except zmq.Again:
++                    # Nobody drains the reports (the scheduler is on another
++                    # host); the step output still reports every load.
++                    if not dropped:
++                        dropped = True
++                        logger.warning(
++                            "Mooncake early-start report queue on TP rank %d "
++                            "is full; dropping early reports",
++                            tp_rank,
++                        )
++
++        def report_load_done(req_id: str, load_seq: int) -> None:
++            send(EARLY_LOAD_DONE, req_id, load_seq)
++
++        def serve_loads() -> None:
++            while True:
++                req_id, block_ids, block_hashes, load_spec = msgspec.msgpack.decode(
++                    ingress.recv(), type=EarlyLoadPush
++                )
++                if not self._claimed_loads.claim(req_id, load_spec.load_seq):
++                    continue  # The step metadata delivered it first.
++                load_spec.token_len = load_spec.kvpool_cached_tokens
++                self.store_service.load_queue.put(
++                    ReqMeta(
++                        req_id=req_id,
++                        token_len_chunk=0,
++                        block_ids=block_ids,
++                        block_hashes=block_hashes,  # type: ignore[arg-type]
++                        can_save=False,
++                        load_spec=load_spec,
++                    )
++                )
++
++        self._report_load_done = report_load_done
++        threading.Thread(
++            target=serve_loads, daemon=True, name="MooncakeLoadIngress"
++        ).start()
++        # The ingress is bound: the scheduler starts pushing once every rank
++        # of the engine has said so. A rank it cannot hear from (on another
++        # host) keeps early start off for the whole engine.
++        send(EARLY_LOAD_READY, "", -1)
++
++    def _start_tcp_early_load_ingress(self) -> None:
++        """Take early-start loads over TCP (the engine spans hosts).
++
++        If the socket cannot be bound, this rank reports no handshake, so the
++        scheduler never sees every rank ready and early start stays off for
++        the engine; loads arrive in the step metadata as without it.
++        """
++        tp_rank = self.tp_rank
++        host = get_ip()
++        try:
++            ingress = TcpEarlyLoadIngress(
++                tp_rank,
++                host,
++                ready_report=msgspec.msgpack.encode(
++                    (EARLY_LOAD_READY, tp_rank, "", -1)
++                ),
++                on_load=self._queue_tcp_pushed_load,
++            )
++        except Exception:
++            logger.exception(
++                "Mooncake early-start: TP rank %d cannot listen on %s; early "
++                "start stays off for this engine",
++                tp_rank,
++                host,
++            )
++            return
++
++        def report_load_done(req_id: str, load_seq: int) -> None:
++            ingress.report(
++                msgspec.msgpack.encode((EARLY_LOAD_DONE, tp_rank, req_id, load_seq))
++            )
++
++        self._early_tcp_ingress = ingress
++        self._report_load_done = report_load_done
++        logger.info(
++            "Mooncake early-start: TP rank %d takes loads over TCP at %s (the "
++            "engine spans hosts); waiting for the scheduler",
++            tp_rank,
++            ingress.endpoint,
++        )
++
++    def _queue_tcp_pushed_load(self, payload: bytes) -> None:
++        req_id, block_ids, block_hashes, load_spec = msgspec.msgpack.decode(
++            payload, type=EarlyLoadPush
++        )
++        if not self._claimed_loads.claim_push(req_id, load_spec.load_seq):
++            return  # The step metadata delivered it first.
++        load_spec.token_len = load_spec.kvpool_cached_tokens
++        self.store_service.load_queue.put(
++            ReqMeta(
++                req_id=req_id,
++                token_len_chunk=0,
++                block_ids=block_ids,
++                block_hashes=block_hashes,  # type: ignore[arg-type]
++                can_save=False,
++                load_spec=load_spec,
++            )
++        )
++
++    def get_handshake_metadata(self) -> MooncakeStoreHandshakeMetadata | None:
++        """This rank's TCP early-start ingress, for the scheduler; None on
++        one host, where early start runs over IPC."""
++        if self._early_tcp_ingress is None:
++            return None
++        return self._early_tcp_ingress.handshake()
++
++    def _init_tp_sharded_load(self) -> None:
++        """Pick the groups whose loads are split across the TP ranks.
++
++        Every rank picks the same groups: the choice depends only on the
++        config and on each group's layout.
++        """
++        if not self._tp_sharded_load:
++            return
++        if self.tp_size == 1 or self.pcp_size > 1 or self.dcp_size > 1:
++            logger.warning(
++                "tp_sharded_load needs TP > 1 without context parallelism "
++                "(tp=%d, pcp=%d, dcp=%d); loads stay unsharded",
++                self.tp_size,
++                self.pcp_size,
++                self.dcp_size,
++            )
++            return
++        views: dict[int, list[torch.Tensor]] = {}
++        for g_idx, (group, db) in enumerate(
++            zip(self._kv_cache_groups, self.token_dbs, strict=True)
++        ):
++            layout = db.store_layout
++            if (
++                group.prefix_cacheable
++                and self._group_tp_replication_factors[g_idx] == self.tp_size
++                and isinstance(layout, RankLocalStoreLayout)
++                and db.chunk_size == layout.block_size
++                and (group_views := layout.block_views())
++            ):
++                views[g_idx] = group_views
++        if not views:
++            logger.warning(
++                "tp_sharded_load: no KV-cache group is replicated across all "
++                "%d TP ranks with a rank-local Store layout; loads stay "
++                "unsharded",
++                self.tp_size,
++            )
++            return
++        self._sharded_group_views = views
++        self._sharded_plans = ShardedLoadPlans()
++        if self.tp_rank == 0:
++            logger.info(
++                "tp_sharded_load: groups %s load 1/%d of their blocks per TP "
++                "rank and all-gather the rest (exchange rounds up to %d MiB)",
++                sorted(views),
++                self.tp_size,
++                self._tp_exchange_bytes >> 20,
++            )
++
++    def exchange_sharded_loads(self, metadata: MooncakeStoreConnectorMetadata) -> None:
++        """Fill in the blocks the other TP ranks loaded, before the forward.
++
++        Runs on every TP rank with the same metadata, so the all-gathers line
++        up. The scheduler lists a load only once every rank reported it
++        without a failure.
++        """
++        plans = self._sharded_plans
++        req_ids = metadata.tp_exchange_req_ids
++        if plans is None or not req_ids:
++            return
++        taken = plans.take(req_ids)
++        if self._tp_all_gather is None:
++            self._tp_all_gather = tp_group_all_gather()
++        start = time.perf_counter()
++        num_blocks, num_bytes = exchange_sharded_blocks(
++            taken,
++            self._sharded_group_views,
++            self.tp_rank,
++            self.tp_size,
++            self._tp_all_gather,
++            self._tp_exchange_bytes,
++        )
++        # Host-side enqueue time: the copies run on the current stream.
++        self._record_kv_connector_operation(
++            operation="tp_exchange",
++            duration_seconds=time.perf_counter() - start,
++            num_keys=num_blocks,
++            num_bytes=num_bytes,
++        )
++
+     def _select_store_layout(
+         self, extra_config: dict[str, Any]
+     ) -> tuple[int | None, str, tuple[_StoreGroupPlan | None, ...] | None]:
+@@ -1923,12 +2231,18 @@
+             hash_block_size = (
+                 self.hash_block_size if group.prefix_cacheable else group.block_size
+             )
++            group_base = metadata
++            if self._is_pcp_replicated(group):
++                # PCP rank 0's namespace, shared by every PCP rank.
++                group_base = dataclasses.replace(
++                    metadata, pcp_rank=0, dcp_rank=self.tp_rank % self.dcp_size
++                )
+             plan = plans[group_idx] if plans is not None else None
+             if plan is None:
+                 token_dbs.append(
+                     ChunkedTokenDatabase(
+                         dataclasses.replace(
+-                            metadata,
++                            group_base,
+                             group_id=group_idx,
+                             tp_rank=(
+                                 self.tp_rank
+@@ -1947,7 +2261,7 @@
+                 f"@store_schema:{plan.schema_fingerprint}"
+             )
+             group_metadata = dataclasses.replace(
+-                metadata,
++                group_base,
+                 group_id=group_idx,
+                 tp_rank=plan.tp_rank,
+                 store_namespace=group_namespace,
+@@ -2074,12 +2388,30 @@
+             self._group_tp_replication_factor(group) for group in self._kv_cache_groups
+         )
+ 
++    def _is_pcp_replicated(self, group: KVCacheGroup) -> bool:
++        """Whether DCP gather keeps a byte-identical copy of this group on every
++        PCP rank (an unsharded group, e.g. a context-K/V-only draft window): the
++        PCP ranks then share its keys and split its PUTs."""
++        return self.generic_kvp and self.pcp_size > 1 and not group.dcp_sharded
++
++    def _compute_group_put_steps(self) -> tuple[int, ...]:
++        """Byte-identical replicas of each group, which split its PUTs."""
++        return tuple(
++            self.pcp_size if self._is_pcp_replicated(group) else factor
++            for group, factor in zip(
++                self._kv_cache_groups, self._group_tp_replication_factors, strict=True
++            )
++        )
++
+     def _init_lookup_key_prefixes(self) -> None:
+-        def rank_namespaces(factor: int) -> tuple[tuple[int, int, int, int], ...]:
++        def rank_namespaces(
++            factor: int, group: KVCacheGroup
++        ) -> tuple[tuple[int, int, int, int], ...]:
+             if self.dcp_size > 1:
+                 # DCP is a TP subdivision: dcp_rank == tp_rank % dcp_size. DCP
+                 # gather shards over PCP x TP instead, with TP innermost.
+                 pcp_stride = self.tp_size if self.generic_kvp else 0
++                pcp_size = 1 if self._is_pcp_replicated(group) else self.pcp_size
+                 return tuple(
+                     (
+                         tp_rank,
+@@ -2087,7 +2419,7 @@
+                         (pcp_rank * pcp_stride + tp_rank) % self.dcp_size,
+                         self.pp_rank,
+                     )
+-                    for pcp_rank in range(self.pcp_size)
++                    for pcp_rank in range(pcp_size)
+                     for tp_rank in range(self.tp_size)
+                 )
+             return tuple(
+@@ -2098,7 +2430,10 @@
+ 
+         self._lookup_key_prefixes = tuple(
+             db.store_layout.lookup_key_prefixes(
+-                rank_namespaces(self._group_tp_replication_factors[g_idx])
++                rank_namespaces(
++                    self._group_tp_replication_factors[g_idx],
++                    self._kv_cache_groups[g_idx],
++                )
+             )
+             for g_idx, db in enumerate(self.token_dbs)
+         )
+@@ -2303,6 +2638,7 @@
+             num_host_segments,
+             num_device_segments,
+         )
++        self._init_tp_sharded_load()
+ 
+         # Start transfer threads
+         if self.can_put:
+@@ -2312,8 +2648,9 @@
+                 self.coord,
+                 self.token_dbs,
+                 self.block_size,
+-                self.tp_rank,
+-                self._group_tp_replication_factors,
++                # The rank among each group's replicas, which split its PUTs.
++                self.pcp_rank if self.generic_kvp else self.tp_rank,
++                self._group_put_steps,
+                 self.kv_role,
+                 ready_event_sending,
+                 self.enable_kv_events,
+@@ -2344,8 +2681,12 @@
+                     group.prefix_cacheable for group in self._kv_cache_groups
+                 ],
+                 is_hma_required=self._is_hma_required,
++                tp_size=self.tp_size,
++                sharded_group_ids=frozenset(self._sharded_group_views),
++                sharded_plans=self._sharded_plans,
+             )
+             recv_thread.name = f"KVCacheStoreRecvingThread-{i}"
++            recv_thread.report_load_done = self._report_load_done
+             recv_thread.start()
+             self.kv_recv_threads.append(recv_thread)
+             ready_events_recving.append(ready_event_recving)
+@@ -2383,6 +2724,8 @@
+             load_spec = request.load_spec
+             if load_spec is None or not load_spec.can_load:
+                 continue
++            if not self._claimed_loads.claim(request.req_id, load_spec.load_seq):
++                continue  # The early-start push delivered it first.
+ 
+             load_spec.token_len = load_spec.kvpool_cached_tokens
+             self.store_service.load_queue.put(request)
+@@ -2427,6 +2770,9 @@
+ 
+         if self.can_put:
+             self._close_ended_store_requests(finished_req_ids, meta)
++        if self._sharded_plans is not None and finished_req_ids:
++            # Plans of failed loads are never exchanged.
++            self._sharded_plans.drop(finished_req_ids)
+ 
+         # Blocks read by a store job are released by the scheduler when the job
+         # reports back (see build_connector_worker_meta), so no request ever waits
+@@ -2669,6 +3015,7 @@
+             block_hashes,
+             token_len,
+             cached_block_pool,
++            num_tokens,
+         )
+         if hit_length >= num_tokens:
+             usable_length = self.coord.align_lookup_length(num_tokens - 1)
+@@ -2678,6 +3025,7 @@
+                 block_hashes,
+                 usable_length,
+                 cached_block_pool,
++                num_tokens,
+             )
+         return (
+             MooncakeLookupResult(
+@@ -2745,7 +3093,8 @@
+ 
+     @property
+     def group_tp_replication_factors(self) -> tuple[int, ...]:
+-        return self._group_tp_replication_factors
++        """Byte-identical replicas of each group, each storing a share of it."""
++        return self._group_put_steps
+ 
+     def close(self) -> None:
+         """Release the MooncakeDistributedStore handle on teardown.
+@@ -2757,6 +3106,10 @@
+         the store itself mounted. Idempotent so it is safe to call from both
+         the explicit shutdown path and `__del__`.
+         """
++        ingress = getattr(self, "_early_tcp_ingress", None)
++        if ingress is not None:
++            self._early_tcp_ingress = None
++            ingress.close()
+         store = getattr(self, "store", None)
+         if store is None:
+             return
+@@ -2952,7 +3305,11 @@
+         self._prefetch_slots = (
+             threading.BoundedSemaphore(prefetch_limit) if prefetch_limit > 0 else None
+         )
+-        self._lookup_ttl_s = extra_config.get("lookup_prefetch_ttl_s", 2.0)
++        self._lookup_ttl_s = extra_config.get(
++            "lookup_prefetch_ttl_s", _LOOKUP_RESULT_MAX_AGE_S
++        )
++        # Read known lookup hits for scheduler stats (VLLM_PREFILL_LOAD_STATS).
++        self._prefill_load_stats = envs.VLLM_PREFILL_LOAD_STATS
+ 
+     def _wait_for_socket(self, event: int, deadline: float) -> None:
+         remaining_ms = int((deadline - time.monotonic()) * 1000)
+@@ -3063,6 +3420,27 @@
+         )
+         return True
+ 
++    def known_hit_length(self, req_id: str) -> int | None:
++        """Read a kept lookup without waiting or starting work.
++
++        None while the lookup is in flight, when none is kept for `req_id`
++        (never submitted, discarded or consumed), or when
++        VLLM_PREFILL_LOAD_STATS is off. A failed or expired lookup reads as
++        0, as `lookup` returns it. The result TTL is not applied."""
++        if not self._prefill_load_stats:
++            return None
++        state = self._lookups.get(req_id)
++        if state is None:
++            return None
++        if state.result is not None:
++            return state.result.hit_length
++        if not state.future.done():
++            return None
++        try:
++            return state.future.result(timeout=0).hit_length
++        except Exception:
++            return 0
++
+     def discard(self, req_id: str) -> None:
+         """Drop any cached/in-flight lookup for `req_id` (e.g. on abort)."""
+         state = self._lookups.pop(req_id, None)
+@@ -3096,6 +3474,141 @@
+             self.discard(req_id)
+         self.executor.shutdown(wait=False, cancel_futures=True)
+         self.socket.close(linger=0)
++
++
++# Early-start report kinds, sent as (kind, tp_rank, req_id, load_seq).
++EARLY_LOAD_READY = "ready"
++EARLY_LOAD_DONE = "done"
++# An early-start load pushed by the scheduler:
++# (req_id, block_ids, block_hashes, load_spec).
++EarlyLoadPush = tuple[str, tuple[list[int], ...], list[bytes], LoadSpec]
++# Unsent early-start messages a socket queues before dropping new ones.
++_EARLY_START_HWM = 65536
++
++
++def early_start_disabled_reason(vllm_config: VllmConfig) -> str | None:
++    """Why early-start loads are off for this engine, or None if they are on.
++
++    MooncakeStoreScheduler and every MooncakeStoreWorker evaluate the same
++    config, so they agree without talking to each other.
++    """
++    assert vllm_config.kv_transfer_config is not None
++    extra_config = vllm_config.kv_transfer_config.kv_connector_extra_config
++    parallel_config = vllm_config.parallel_config
++    if not extra_config.get("load_early_start", True):
++        return "load_early_start is false"
++    if not extra_config.get("load_async", True):
++        return "load_async is false"
++    if not extra_config.get("enable_lookup", True):
++        return "enable_lookup is false"
++    if parallel_config.pipeline_parallel_size != 1:
++        return "pipeline parallelism is on"
++    # Workers bind their load socket by TP rank, which is unique in the
++    # engine only without prefill context parallelism.
++    if parallel_config.prefill_context_parallel_size != 1:
++        return "prefill context parallelism is on"
++    # An engine that spans hosts runs early start over TCP (see
++    # early_start_transport), so it stays on there.
++    return None
++
++
++EarlyStartTransport = Literal["ipc", "tcp"]
++_EARLY_START_TRANSPORTS = ("auto", "ipc", "tcp")
++
++
++def early_start_transport(vllm_config: VllmConfig) -> EarlyStartTransport:
++    """How early-start loads reach the TP ranks.
++
++    `load_early_start_transport` (default "auto"): host-local IPC sockets
++    when the engine runs on one host, TCP when it spans hosts
++    (`nnodes_within_dp` > 1, e.g. a TP8 engine over a leader and a worker
++    pod). "tcp" also works on one host; "ipc" on several hosts keeps early
++    start off (the other host's ranks never report ready). The scheduler and
++    every worker evaluate the same config, so they agree.
++    """
++    assert vllm_config.kv_transfer_config is not None
++    extra_config = vllm_config.kv_transfer_config.kv_connector_extra_config
++    choice = extra_config.get("load_early_start_transport", "auto")
++    if choice not in _EARLY_START_TRANSPORTS:
++        raise ValueError(
++            f"load_early_start_transport must be one of {_EARLY_START_TRANSPORTS},"
++            f" got {choice!r}"
++        )
++    if choice == "auto":
++        nnodes = getattr(vllm_config.parallel_config, "nnodes_within_dp", 1)
++        return "tcp" if nnodes > 1 else "ipc"
++    return cast(EarlyStartTransport, choice)
++
++
++def _bounded_push_socket(ctx: zmq.Context, path: str) -> zmq.Socket:
++    """A connecting PUSH socket that queues at most _EARLY_START_HWM messages.
++
++    make_zmq_socket sets an unlimited high-water mark, so a peer that never
++    drains (or never binds) would grow the queue without bound.
++    """
++    sock = ctx.socket(zmq.PUSH)
++    sock.setsockopt(zmq.SNDHWM, _EARLY_START_HWM)
++    sock.setsockopt(zmq.LINGER, 0)
++    sock.connect(path)
++    return sock
++
++
++class ClaimedEarlyLoads:
++    """Early-start loads this worker has queued, as (req_id, load_seq).
++
++    The scheduler delivers each early-start load twice, pushed to the
++    ingress socket and in the step metadata. The first copy is queued and
++    recorded; the second is dropped and clears the record. Loads without a
++    load_seq arrive only in the metadata and are always queued.
++    """
++
++    def __init__(self, capacity: int = 65536):
++        self._lock = threading.Lock()
++        self._claimed: OrderedDict[tuple[str, int], None] = OrderedDict()
++        self._capacity = capacity
++        # Highest load_seq that came through claim() (the step metadata on
++        # the TCP transport); see claim_push.
++        self._claimed_seq = -1
++
++    def claim(self, req_id: str, load_seq: int) -> bool:
++        if load_seq < 0:
++            return True
++        key = (req_id, load_seq)
++        with self._lock:
++            self._claimed_seq = max(self._claimed_seq, load_seq)
++            return self._claim_locked(key)
++
++    def claim_push(self, req_id: str, load_seq: int) -> bool:
++        """Claim a load pushed over TCP, which may arrive late.
++
++        A TCP push can sit in a queue through a reconnect and arrive after
++        the step metadata ran its load. The scheduler pushes each load before
++        it builds the step metadata that carries it, load_seq grows with
++        time, and the metadata reaches this rank in step order: a push at or
++        below the highest load_seq the metadata delivered is late even when
++        its record was evicted, and is dropped.
++        """
++        if load_seq < 0:
++            return True
++        key = (req_id, load_seq)
++        with self._lock:
++            if key not in self._claimed and load_seq <= self._claimed_seq:
++                return False
++            return self._claim_locked(key)
++
++    def _claim_locked(self, key: tuple[str, int]) -> bool:
++        if key in self._claimed:
++            del self._claimed[key]
++            return False
++        self._claimed[key] = None
++        if len(self._claimed) > self._capacity:
++            # A push whose copy never came (the push was dropped).
++            self._claimed.popitem(last=False)
++        return True
++
++    def __len__(self) -> int:
++        with self._lock:
++            return len(self._claimed)
+ 
+ 
+ def get_zmq_rpc_path_lookup(vllm_config: VllmConfig) -> str:
+diff -ru -x * /private/tmp/claude-501/s/606897311448/scratchpad/glm54_engine/vllm/vllm/distributed/kv_transfer/kv_connector/v1/multi_connector.py /Users/clawdbot/.openclaw/workspace/research/glm54_int4int8_1223/engine/image_src/vllm/distributed/kv_transfer/kv_connector/v1/multi_connector.py
+--- /private/tmp/claude-501/s/606897311448/scratchpad/glm54_engine/vllm/vllm/distributed/kv_transfer/kv_connector/v1/multi_connector.py	2026-12-23 11:52:01
++++ /Users/clawdbot/.openclaw/workspace/research/glm54_int4int8_1223/engine/image_src/vllm/distributed/kv_transfer/kv_connector/v1/multi_connector.py	2026-12-22 23:29:29
+@@ -548,6 +548,15 @@
+             request, num_external_tokens
+         )
+ 
++    def get_known_external_hit_tokens(self, request: "Request") -> int | None:
++        # Match admission's first-positive policy. An earlier unknown connector
++        # may win, so a later known hit cannot be used in that case.
++        for connector in self._connectors:
++            hit = connector.get_known_external_hit_tokens(request)
++            if hit is None or hit > 0:
++                return hit
++        return 0
++
+     def update_state_after_alloc(
+         self, request: "Request", blocks: "KVCacheBlocks", num_external_tokens: int
+     ):
+@@ -720,6 +729,14 @@
+ 
+     def has_pending_block_frees(self) -> bool:
+         return any(c.has_pending_block_frees() for c in self._connectors)
++
++    def prefetch_lookups(self, requests: Iterable["Request"]) -> None:
++        requests = list(requests)
++        for c in self._connectors:
++            c.prefetch_lookups(requests)
++
++    def take_finished_loads(self) -> set[str]:
++        return set().union(*(c.take_finished_loads() for c in self._connectors))
+ 
+     def has_pending_push_work(self) -> bool:
+         return any(c.has_pending_push_work() for c in self._connectors)
+diff -ru -x * /private/tmp/claude-501/s/606897311448/scratchpad/glm54_engine/vllm/vllm/distributed/kv_transfer/kv_connector/v1/nixl/base_worker.py /Users/clawdbot/.openclaw/workspace/research/glm54_int4int8_1223/engine/image_src/vllm/distributed/kv_transfer/kv_connector/v1/nixl/base_worker.py
+--- /private/tmp/claude-501/s/606897311448/scratchpad/glm54_engine/vllm/vllm/distributed/kv_transfer/kv_connector/v1/nixl/base_worker.py	2026-12-23 11:52:01
++++ /Users/clawdbot/.openclaw/workspace/research/glm54_int4int8_1223/engine/image_src/vllm/distributed/kv_transfer/kv_connector/v1/nixl/base_worker.py	2026-12-22 23:29:29
+@@ -524,6 +524,26 @@
+             regions.add(i)
+         return regions
+ 
++    def _replicate_tp1_draft_regions(self) -> None:
++        """A draft at TP 1 keeps its whole KV cache on every rank (and runs at
++        DCP 1), as MLA does: transfer its regions REPLICATE and read its groups
++        whole from one rank of a DCP peer."""
++        regions = self._head_sharded_draft_regions
++        if not regions:
++            return
++        spec_config = self.vllm_config.speculative_config
++        assert spec_config is not None
++        if spec_config.draft_tensor_parallel_size != 1:
++            return
++        for region in regions:
++            self._region_is_mla[region] = True
++        self._dcp_replicated_groups |= {
++            group_id
++            for group_id, group_regions in enumerate(self._group_region_indices)
++            if group_regions and regions.issuperset(group_regions)
++        }
++        self._head_sharded_draft_regions = set()
++
+     def _compat_backend_name(self) -> str:
+         """Attention backend name folded into the compatibility hash.
+ 
+@@ -2088,6 +2108,7 @@
+             for group_id in range(len(self.kv_cache_config.transfer_groups))
+         ]
+         self._head_sharded_draft_regions = self._get_head_sharded_draft_regions()
++        self._replicate_tp1_draft_regions()
+ 
+         self.kv_caches_base_addr[self.engine_id][self.tp_rank] = seen_base_addresses
+         self.num_regions = len(seen_base_addresses)
+@@ -3168,7 +3189,7 @@
+             self.dcp_size > 1 or (remote_dcp_size > 1 and self._TRANSFER_MODE != "pull")
+         ):
+             raise NotImplementedError(
+-                "NIXL with a DCP-replicated MLA draft cache only supports "
++                "NIXL with a DCP-replicated draft cache only supports "
+                 "pulling from a DCP prefill into a non-DCP decode: "
+                 f"local DCP={self.dcp_size}, remote DCP={remote_dcp_size}, "
+                 f"transfer_mode={self._TRANSFER_MODE}."
+diff -ru -x * /private/tmp/claude-501/s/606897311448/scratchpad/glm54_engine/vllm/vllm/distributed/kv_transfer/kv_connector/v1/nixl/connector.py /Users/clawdbot/.openclaw/workspace/research/glm54_int4int8_1223/engine/image_src/vllm/distributed/kv_transfer/kv_connector/v1/nixl/connector.py
+--- /private/tmp/claude-501/s/606897311448/scratchpad/glm54_engine/vllm/vllm/distributed/kv_transfer/kv_connector/v1/nixl/connector.py	2026-12-23 11:52:01
++++ /Users/clawdbot/.openclaw/workspace/research/glm54_int4int8_1223/engine/image_src/vllm/distributed/kv_transfer/kv_connector/v1/nixl/connector.py	2026-12-22 23:29:29
+@@ -218,6 +218,16 @@
+             request, blocks, num_external_tokens
+         )
+ 
++    def get_known_external_hit_tokens(self, request: "Request") -> int | None:
++        """Report zero for requests that cannot receive KV through NIXL."""
++        params = request.kv_transfer_params
++        if params and (
++            params.get("do_remote_prefill")
++            or (params.get("do_remote_decode") and params.get("remote_block_ids"))
++        ):
++            return None
++        return 0
++
+     def build_connector_meta(
+         self,
+         scheduler_output: SchedulerOutput,
+@@ -274,7 +284,7 @@
+         """Allocate the KV cache with fabric-exportable cuMem handles where
+         the GPU supports them (e.g. GB200/GB300 NVL72), so UCX reads it from
+         other nodes of the NVLink domain over NVLink instead of the NIC.
+-        `kv_cache_fabric_memory` (default "auto") turns this on or off."""
++        ``kv_cache_fabric_memory`` (default "auto") turns this on or off."""
+         if self.connector_worker is None or self.connector_worker.use_host_buffer:
+             return None
+         mode = self._kv_transfer_config.get_from_extra_config(
+diff -ru -x * /private/tmp/claude-501/s/606897311448/scratchpad/glm54_engine/vllm/vllm/distributed/kv_transfer/kv_connector/v1/nixl/pull_worker.py /Users/clawdbot/.openclaw/workspace/research/glm54_int4int8_1223/engine/image_src/vllm/distributed/kv_transfer/kv_connector/v1/nixl/pull_worker.py
+--- /private/tmp/claude-501/s/606897311448/scratchpad/glm54_engine/vllm/vllm/distributed/kv_transfer/kv_connector/v1/nixl/pull_worker.py	2026-12-23 11:52:01
++++ /Users/clawdbot/.openclaw/workspace/research/glm54_int4int8_1223/engine/image_src/vllm/distributed/kv_transfer/kv_connector/v1/nixl/pull_worker.py	2026-12-22 23:29:29
+@@ -289,7 +289,7 @@
+             if dcp_active and self._dcp_replicated_groups:
+                 raise NotImplementedError(
+                     "Region-mapped NIXL pulls with DCP do not support "
+-                    "DCP-replicated MLA draft groups"
++                    "DCP-replicated draft groups"
+                 )
+             if self.block_size != remote_info.remote_block_size:
+                 raise NotImplementedError(
+Only in /private/tmp/claude-501/s/606897311448/scratchpad/glm54_engine/vllm/vllm/entrypoints/serve/instrumentator: static
+diff -ru -x * /private/tmp/claude-501/s/606897311448/scratchpad/glm54_engine/vllm/vllm/envs.py /Users/clawdbot/.openclaw/workspace/research/glm54_int4int8_1223/engine/image_src/vllm/envs.py
+--- /private/tmp/claude-501/s/606897311448/scratchpad/glm54_engine/vllm/vllm/envs.py	2026-12-23 11:52:01
++++ /Users/clawdbot/.openclaw/workspace/research/glm54_int4int8_1223/engine/image_src/vllm/envs.py	2026-12-22 23:29:30
+@@ -46,6 +46,7 @@
+     NO_COLOR: bool = False
+     FORCE_COLOR: bool = False
+     VLLM_LOG_STATS_INTERVAL: float = 10.0
++    VLLM_PREFILL_LOAD_STATS: bool = False
+     VLLM_TRACE_FUNCTION: int = 0
+     VLLM_USE_FLASHINFER_SAMPLER: bool = True
+     VLLM_PP_LAYER_PARTITION: str | None = None
+@@ -892,6 +893,12 @@
+         val
+         if (val := float(os.getenv("VLLM_LOG_STATS_INTERVAL", "10."))) > 0.0
+         else 10.0
++    ),
++    # Fill SchedulerStats.num_outstanding_prefill_* each step, for a prefill
++    # router that balances workers by outstanding prefill work (Dynamo
++    # --router-prefill-load-signal). Off: the fields stay None.
++    "VLLM_PREFILL_LOAD_STATS": lambda: bool(
++        int(os.getenv("VLLM_PREFILL_LOAD_STATS", "0"))
+     ),
+     # Trace function calls
+     # If set to 1, vllm will trace function calls
+Only in /private/tmp/claude-501/s/606897311448/scratchpad/glm54_engine/vllm/vllm/kernels/helion: configs
+Only in /private/tmp/claude-501/s/606897311448/scratchpad/glm54_engine/vllm/vllm/model_executor/layers/fused_moe: configs
+diff -ru -x * /private/tmp/claude-501/s/606897311448/scratchpad/glm54_engine/vllm/vllm/model_executor/layers/fused_moe/deep_gemm_mega_moe.py /Users/clawdbot/.openclaw/workspace/research/glm54_int4int8_1223/engine/image_src/vllm/model_executor/layers/fused_moe/deep_gemm_mega_moe.py
+--- /private/tmp/claude-501/s/606897311448/scratchpad/glm54_engine/vllm/vllm/model_executor/layers/fused_moe/deep_gemm_mega_moe.py	2026-12-23 11:52:01
++++ /Users/clawdbot/.openclaw/workspace/research/glm54_int4int8_1223/engine/image_src/vllm/model_executor/layers/fused_moe/deep_gemm_mega_moe.py	2026-12-22 23:29:29
+@@ -353,11 +353,14 @@
+         self.top_k = top_k
+         self.hidden_size = hidden_size
+         self.intermediate_size = intermediate_size
+-        self.max_num_tokens = (
+-            max_num_tokens
+-            if max_num_tokens is not None
+-            else vllm_config.scheduler_config.max_num_batched_tokens
+-        )
++        if max_num_tokens is None:
++            max_num_tokens = vllm_config.scheduler_config.max_num_batched_tokens
++            if vllm_config.parallel_config.enable_expert_parallel:
++                # Under PCP with EP, each rank routes only its own share.
++                from vllm.v1.worker.gpu.pcp_manager import max_num_local_tokens
++
++                max_num_tokens = max_num_local_tokens(vllm_config)
++        self.max_num_tokens = max_num_tokens
+         self.weight_format = weight_format
+         self.activation = activation
+         self.fast_math = fast_math
+Only in /private/tmp/claude-501/s/606897311448/scratchpad/glm54_engine/vllm/vllm/model_executor/layers/mamba/ops: configs
+Only in /private/tmp/claude-501/s/606897311448/scratchpad/glm54_engine/vllm/vllm/model_executor/layers/quantization/utils: configs
+diff -ru -x * /private/tmp/claude-501/s/606897311448/scratchpad/glm54_engine/vllm/vllm/model_executor/models/config.py /Users/clawdbot/.openclaw/workspace/research/glm54_int4int8_1223/engine/image_src/vllm/model_executor/models/config.py
+--- /private/tmp/claude-501/s/606897311448/scratchpad/glm54_engine/vllm/vllm/model_executor/models/config.py	2026-12-23 11:52:01
++++ /Users/clawdbot/.openclaw/workspace/research/glm54_int4int8_1223/engine/image_src/vllm/model_executor/models/config.py	2026-12-22 23:29:29
+@@ -397,14 +397,19 @@
+                 "only the MegaMoE experts (--moe-backend deep_gemm_mega_moe, the "
+                 "NVFP4 default) support it",
+             )
+-        if (
+-            vllm_config.speculative_config is not None
+-            and vllm_config.speculative_config.method != "mtp"
++        # extract_hidden_states runs no draft model: it caches the aux hidden
++        # states the forward returns (set_aux_hidden_state_layers) for a draft
++        # trainer's teacher, so it shares none of the loop's KV or decode paths.
++        # dflash (DFlash/DFlash2 drafts) reads the same aux hidden states and
++        # keeps its own attention layers in separate KV cache groups.
++        if vllm_config.speculative_config is not None and (
++            vllm_config.speculative_config.method
++            not in ("mtp", "extract_hidden_states", "dflash")
+         ):
+             reject(
+                 "--speculative-config",
+                 vllm_config.speculative_config.method,
+-                "only MTP speculative decoding is supported",
++                "only MTP, DFlash and extract_hidden_states are supported",
+             )
+         if vllm_config.attention_config.hisparse_config is not None:
+             reject(
+diff -ru -x * /private/tmp/claude-501/s/606897311448/scratchpad/glm54_engine/vllm/vllm/model_executor/models/qwen3.py /Users/clawdbot/.openclaw/workspace/research/glm54_int4int8_1223/engine/image_src/vllm/model_executor/models/qwen3.py
+--- /private/tmp/claude-501/s/606897311448/scratchpad/glm54_engine/vllm/vllm/model_executor/models/qwen3.py	2026-12-23 11:52:01
++++ /Users/clawdbot/.openclaw/workspace/research/glm54_int4int8_1223/engine/image_src/vllm/model_executor/models/qwen3.py	2026-12-22 23:29:29
+@@ -86,6 +86,7 @@
+         hidden_act: str,
+         quant_config: QuantizationConfig | None = None,
+         prefix: str = "",
++        disable_tp: bool = False,
+     ) -> None:
+         super().__init__()
+         self.gate_up_proj = MergedColumnParallelLinear(
+@@ -94,6 +95,7 @@
+             bias=False,
+             quant_config=quant_config,
+             prefix=f"{prefix}.gate_up_proj",
++            disable_tp=disable_tp,
+         )
+         self.down_proj = RowParallelLinear(
+             intermediate_size,
+@@ -101,6 +103,7 @@
+             bias=False,
+             quant_config=quant_config,
+             prefix=f"{prefix}.down_proj",
++            disable_tp=disable_tp,
+         )
+         if hidden_act != "silu":
+             raise ValueError(
+diff -ru -x * /private/tmp/claude-501/s/606897311448/scratchpad/glm54_engine/vllm/vllm/model_executor/models/qwen3_dflash.py /Users/clawdbot/.openclaw/workspace/research/glm54_int4int8_1223/engine/image_src/vllm/model_executor/models/qwen3_dflash.py
+--- /private/tmp/claude-501/s/606897311448/scratchpad/glm54_engine/vllm/vllm/model_executor/models/qwen3_dflash.py	2026-12-23 11:52:01
++++ /Users/clawdbot/.openclaw/workspace/research/glm54_int4int8_1223/engine/image_src/vllm/model_executor/models/qwen3_dflash.py	2026-12-22 23:29:29
+@@ -216,11 +216,12 @@
+         prefix: str = "",
+         attn_type: str = AttentionType.DECODER,
+         query_pre_quantized: bool = False,
++        disable_tp: bool = False,
+     ) -> None:
+         super().__init__()
+         self.layer_name = prefix
+         self.hidden_size = hidden_size
+-        tp_size = get_tensor_model_parallel_world_size()
++        tp_size = 1 if disable_tp else get_tensor_model_parallel_world_size()
+         self.total_num_heads = num_heads
+         assert self.total_num_heads % tp_size == 0
+         self.num_heads = self.total_num_heads // tp_size
+@@ -244,6 +245,7 @@
+             bias=attention_bias,
+             quant_config=quant_config,
+             prefix=f"{prefix}.qkv_proj",
++            disable_tp=disable_tp,
+         )
+         self.o_proj = RowParallelLinear(
+             self.total_num_heads * self.head_dim,
+@@ -251,6 +253,7 @@
+             bias=attention_bias,  # DFlash has o_proj bias when using attention bias
+             quant_config=quant_config,
+             prefix=f"{prefix}.o_proj",
++            disable_tp=disable_tp,
+         )
+ 
+         self.rotary_emb = get_rope(
+@@ -364,6 +367,8 @@
+         # acceptance collapses and nothing errors -- so a checkpoint that was
+         # distilled the other way has to say so here.
+         is_neox_style = getattr(config, "is_neox_style", True)
++        # draft_tensor_parallel_size=1 under a TP target: replicate the layer.
++        disable_tp = vllm_config.parallel_config.tensor_parallel_size == 1
+ 
+         self.self_attn = DFlashQwen3Attention(
+             hidden_size=self.hidden_size,
+@@ -383,6 +388,7 @@
+             rope_parameters=config.rope_parameters,
+             prefix=f"{prefix}.self_attn",
+             attn_type=attn_type,
++            disable_tp=disable_tp,
+         )
+         self.mlp = Qwen3MLP(
+             hidden_size=self.hidden_size,
+@@ -390,6 +396,7 @@
+             hidden_act=config.hidden_act,
+             quant_config=quant_config,
+             prefix=f"{prefix}.mlp",
++            disable_tp=disable_tp,
+         )
+         self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+         self.post_attention_layernorm = RMSNorm(
+diff -ru -x * /private/tmp/claude-501/s/606897311448/scratchpad/glm54_engine/vllm/vllm/model_executor/warmup/deep_gemm_warmup.py /Users/clawdbot/.openclaw/workspace/research/glm54_int4int8_1223/engine/image_src/vllm/model_executor/warmup/deep_gemm_warmup.py
+--- /private/tmp/claude-501/s/606897311448/scratchpad/glm54_engine/vllm/vllm/model_executor/warmup/deep_gemm_warmup.py	2026-12-23 11:52:01
++++ /Users/clawdbot/.openclaw/workspace/research/glm54_int4int8_1223/engine/image_src/vllm/model_executor/warmup/deep_gemm_warmup.py	2026-12-22 23:29:29
+@@ -529,6 +529,8 @@
+     uses_mega_gate = _mega_moe_uses_mega_gate(module) and module.use_mega_gate
+     if module.use_sequence_parallel:
+         max_tokens = cdiv(max_tokens, module.tp_size)
++    # Forward rejects batches larger than the symmetric buffer.
++    max_tokens = min(max_tokens, experts.max_num_tokens)
+ 
+     m_values: dict[tuple, int] = {}
+     for num_tokens in range(1, max_tokens + 1):
+Only in /private/tmp/claude-501/s/606897311448/scratchpad/glm54_engine/vllm/vllm/models/deepseek_v41/amd/ops: topk512_gfx942.cu
+diff -ru -x * /private/tmp/claude-501/s/606897311448/scratchpad/glm54_engine/vllm/vllm/models/glm5next/common/multimodal.py /Users/clawdbot/.openclaw/workspace/research/glm54_int4int8_1223/engine/image_src/vllm/models/glm5next/common/multimodal.py
+--- /private/tmp/claude-501/s/606897311448/scratchpad/glm54_engine/vllm/vllm/models/glm5next/common/multimodal.py	2026-12-23 11:52:01
++++ /Users/clawdbot/.openclaw/workspace/research/glm54_int4int8_1223/engine/image_src/vllm/models/glm5next/common/multimodal.py	2026-12-22 23:29:29
+@@ -87,6 +87,35 @@
+         return x
+ 
+ 
++# ViT chunk size in output tokens. Frames are independent until the merged output
++# (per-frame attention, spatial-only downsample, tokenwise MLPs), so a long input
++# runs whole frames at a time and its transients (~128 KiB per token) scale with
++# this, not the video. Throughput is flat from ~4k tokens per pass on B300.
++VIT_CHUNK_SIZE = 8192
++
++
++def _frame_groups(grid_thw: list[list[int]], max_patches: int) -> list[list[list[int]]]:
++    """Split `[t, h, w]` items into consecutive groups of whole frames with at
++    most `max_patches` patches each (a larger frame gets a group of its own)."""
++    groups: list[list[list[int]]] = []
++    group: list[list[int]] = []
++    size = 0
++    for t, h, w in grid_thw:
++        frame = h * w
++        while t:
++            n = min(t, max(1, (max_patches - size) // frame))
++            if size and size + n * frame > max_patches:
++                groups.append(group)
++                group, size = [], 0
++                continue
++            group.append([n, h, w])
++            size += n * frame
++            t -= n
++    if group:
++        groups.append(group)
++    return groups
++
++
+ class Glm5NextVisionMLP(nn.Module):
+     def __init__(
+         self,
+@@ -578,14 +607,37 @@
+         *,
+         encoder_metadata: dict[str, torch.Tensor] | None = None,
+     ) -> torch.Tensor:
++        if encoder_metadata is not None:
++            # Encoder CUDA graphs: one pass, bounded by the graph token budget.
++            return self._forward(x, encoder_metadata)
++        if not isinstance(grid_thw, list):
++            grid_thw = grid_thw.tolist()
++        max_patches = VIT_CHUNK_SIZE * self.spatial_merge_size**2
++        groups = _frame_groups(grid_thw, max_patches)
++        if len(groups) == 1:
++            return self._forward(x, self.prepare_encoder_metadata(grid_thw))
++        merge = self.spatial_merge_size**2
++        out = torch.empty(
++            (x.shape[0] // merge, self.out_hidden_size),
++            dtype=self.dtype,
++            device=self.device,
++        )
++        start = 0
++        for group in groups:
++            end = start + sum(t * h * w for t, h, w in group)
++            out[start // merge : end // merge] = self._forward(
++                x[start:end], self.prepare_encoder_metadata(group)
++            )
++            start = end
++        return out
++
++    def _forward(
++        self, x: torch.Tensor, encoder_metadata: dict[str, torch.Tensor]
++    ) -> torch.Tensor:
+         # patchify
+         x = self.input_norm(x.to(device=self.device), self.dtype)
+         x = self.patch_embed(x)
+ 
+-        if encoder_metadata is None:
+-            if not isinstance(grid_thw, list):
+-                grid_thw = grid_thw.tolist()
+-            encoder_metadata = self.prepare_encoder_metadata(grid_thw)
+         rotary_pos_emb_cos_sin = torch.cat(
+             [
+                 encoder_metadata["rotary_pos_emb_cos"],
+diff -ru -x * /private/tmp/claude-501/s/606897311448/scratchpad/glm54_engine/vllm/vllm/models/glm_loop/common/multimodal.py /Users/clawdbot/.openclaw/workspace/research/glm54_int4int8_1223/engine/image_src/vllm/models/glm_loop/common/multimodal.py
+--- /private/tmp/claude-501/s/606897311448/scratchpad/glm54_engine/vllm/vllm/models/glm_loop/common/multimodal.py	2026-12-23 11:52:01
++++ /Users/clawdbot/.openclaw/workspace/research/glm54_int4int8_1223/engine/image_src/vllm/models/glm_loop/common/multimodal.py	2026-12-22 23:29:29
+@@ -103,6 +103,10 @@
+         ):
+             setattr(self, name, getattr(self.language_model, name))
+ 
++    def set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
++        # The decoder is not an EagleModelMixin; its causal LM sets the layers.
++        self.language_model.set_aux_hidden_state_layers(layers)
++
+     def get_encoder_cudagraph_config(self):
+         config = super().get_encoder_cudagraph_config()
+         config.buffer_keys.remove("pos_embeds")
+diff -ru -x * /private/tmp/claude-501/s/606897311448/scratchpad/glm54_engine/vllm/vllm/models/glm_loop/nvidia/attention.py /Users/clawdbot/.openclaw/workspace/research/glm54_int4int8_1223/engine/image_src/vllm/models/glm_loop/nvidia/attention.py
+--- /private/tmp/claude-501/s/606897311448/scratchpad/glm54_engine/vllm/vllm/models/glm_loop/nvidia/attention.py	2026-12-23 11:52:01
++++ /Users/clawdbot/.openclaw/workspace/research/glm54_int4int8_1223/engine/image_src/vllm/models/glm_loop/nvidia/attention.py	2026-12-22 23:29:29
+@@ -12,6 +12,7 @@
+ """
+ 
+ import functools
++import inspect
+ from collections.abc import Callable
+ from copy import copy
+ from dataclasses import replace
+@@ -88,10 +89,7 @@
+     flat_kv_row_view,
+     triton_convert_req_index_to_global_index,
+ )
+-from vllm.v1.attention.ops.flashmla import (
+-    flash_mla_sparse_fwd,
+-    flashmla_supports_fp32_kv_scales,
+-)
++from vllm.v1.attention.ops.flashmla import flash_mla_sparse_fwd
+ from vllm.v1.attention.ops.merge_attn_states import merge_attn_states
+ from vllm.v1.attention.ops.pcp import (
+     finalize_mla_pcp_decode,
+@@ -340,6 +338,17 @@
+ # 16-head tokens share a 64-head tile, or two 64-head tokens the 128-head one.
+ _PACKED_HEADS = {16: 64, 64: 128}
+ 
++
++@functools.cache
++def _packed_prefill_supported() -> bool:
++    """Whether this FlashMLA build's sparse prefill takes `row_group_mask`
++    (packed tiles); builds without it attend one token per tile."""
++    try:
++        params = inspect.signature(flash_mla_sparse_fwd).parameters
++    except (TypeError, ValueError):
++        return False
++    return "row_group_mask" in params
++
+ # Up to this many tokens the indexer's [wk; weights_proj] BF16 projection runs
+ # as the low-latency BF16 GEMM: 1.9 / 2.8 us at 4 / 32 tokens on GB300 against
+ # cuBLAS's 4.4 / 4.5 plus its split-K reduce, same products, BF16 out.
+@@ -424,6 +433,8 @@
+             if (replicated and impl.dcp_world_size > 1)
+             else _PACKED_HEADS.get(impl.num_heads)
+         )
++        if not _packed_prefill_supported():
++            packed = None
+         padded_heads = impl._compute_fp8_decode_padded_heads(impl.num_heads)
+         # 64-head tokens pair up on SM100 in the two-CTA 128-head kernel up to
+         # _PAIR_128_MAX_SEQ_LEN; past that, unpacked head64 avoids bitmap scan
+@@ -453,7 +464,9 @@
+         if (
+             md.num_prefills == 0
+             or md.prefill_max_seq_len == 0
+-            or impl.kv_cache_dtype not in ("fp8_ds_mla", "nvfp4_ds_mla")
++            # Without a BF16 workspace (a BF16 cache, or FP8 mixed-batch mode)
++            # prefill attends straight from the cache.
++            or impl.prefill_workspace_shape is None
+             or (impl.dcp_world_size > 1 and not replicated)
+         ):
+             return None
+@@ -785,10 +798,9 @@
+         if self.kv_cache_dtype == "fp8_ds_mla" and self._kv_scale_is_pow2:
+             logger.warning_once(
+                 "GLM Loop FP8 KV: continuous scales need SM100, FlashMLA sparse "
+-                "with FP32 KV scale support and sparse_mla_force_mqa, TP1/PP1 "
+-                "without context parallelism, HiSparse or KV transfer, the fused "
+-                "prologue, and at most 65535 batched tokens; using power-of-two "
+-                "scales instead."
++                "with sparse_mla_force_mqa, TP1/PP1 without context parallelism, "
++                "HiSparse or KV transfer, the fused prologue, and at most 65535 "
++                "batched tokens; using power-of-two scales instead."
+             )
+         # FlashMLA's FP8 decode applies continuous scales as stored, rounding
+         # the dequantized keys to BF16 (0.3% more attention error against the
+@@ -842,7 +854,6 @@
+         parallel = self._vllm_config.parallel_config
+         return (
+             isinstance(self.impl, FlashMLASparseImpl)
+-            and flashmla_supports_fp32_kv_scales
+             and current_platform.is_device_capability_family(100)
+             and self._vllm_config.attention_config.sparse_mla_force_mqa
+             and parallel.tensor_parallel_size == 1
+@@ -940,6 +951,7 @@
+         # 64 heads: eager prefill rows pair up in the 128-head kernel.
+         self._pairs_prefill = (
+             _PACKED_HEADS.get(impl.num_heads) == 128
++            and _packed_prefill_supported()
+             and current_platform.is_device_capability_family(100)
+             and not self._fp8_query
+             and not self._batch_invariant_sparse
+diff -ru -x * /private/tmp/claude-501/s/606897311448/scratchpad/glm54_engine/vllm/vllm/models/glm_loop/nvidia/model.py /Users/clawdbot/.openclaw/workspace/research/glm54_int4int8_1223/engine/image_src/vllm/models/glm_loop/nvidia/model.py
+--- /private/tmp/claude-501/s/606897311448/scratchpad/glm54_engine/vllm/vllm/models/glm_loop/nvidia/model.py	2026-12-23 11:52:01
++++ /Users/clawdbot/.openclaw/workspace/research/glm54_int4int8_1223/engine/image_src/vllm/models/glm_loop/nvidia/model.py	2026-12-22 23:29:29
+@@ -554,25 +554,6 @@
+         self.decode_boundaries = Boundaries(config, decode) if decode else None
+         self._region_betas: torch.Tensor | None = None
+ 
+-    def _bind_next_norms(self) -> None:
+-        # Plain references, not submodules: a registered alias would come first
+-        # in named_parameters() and hide the norm's name from a later update.
+-        for slot in range(self.start_layer, self.end_layer - 1):
+-            nxt = self.layers[slot + 1]
+-            if slot + 1 not in self.loop_layout.region_boundaries:
+-                self.layers[slot].__dict__["_glm_loop_next_norm"] = nxt.input_layernorm
+-                nxt._prev_mlp_reduced = getattr(
+-                    self.layers[slot], "mlp_output_reduced", False
+-                )
+-            else:
+-                # Only the specialized decode's fused region entry.
+-                self.layers[slot].__dict__["_glm_loop_region_norm"] = (
+-                    nxt.input_layernorm
+-                )
+-        if self.loop_layout.coda_layers and self.pp_last:
+-            last = self.layers[self.loop_layout.effective_layers - 1]
+-            last.__dict__["_glm_loop_region_norm"] = self.norm
+-
+     def forward(
+         self,
+         input_ids: torch.Tensor | None,
+@@ -604,16 +585,21 @@
+         layout = self.loop_layout
+         if not getattr(self, "_next_norms_bound", False):
+             self._bind_next_norms()
+-            self._next_norms_bound = True
+         if self.decode_boundaries is not None:
+             self.decode_boundaries.build()
+         state = _GlmLoopState()
+         mlp_reduced = False
++        aux_layers = self.aux_hidden_state_layers
++        aux_hidden_states: list[torch.Tensor] = []
+         for slot in range(self.start_layer, self.end_layer):
+             if slot in layout.region_boundaries:
+                 hidden_states, residual, attn_in = self._enter_region(
+                     slot, hidden_states, residual, state, mlp_reduced
+                 )
++            if slot in aux_layers:
++                aux_hidden_states.append(
++                    self._stream(hidden_states, residual, mlp_reduced)
++                )
+             layer = self.layers[slot]
+             hidden_states, residual = layer(positions, hidden_states, residual, attn_in)
+             mlp_reduced = getattr(layer, "mlp_output_reduced", False)
+@@ -631,13 +617,80 @@
+             hidden_states, residual, _ = self._enter_region(
+                 layout.first_coda_slot, hidden_states, residual, state, mlp_reduced
+             )
++        if self.end_layer in aux_layers:
++            aux_hidden_states.append(
++                self._stream(hidden_states, residual, mlp_reduced)
++            )
+ 
+         if residual is None:
+-            return cast(torch.Tensor, self.norm(hidden_states))
+-        if mlp_reduced:
+-            return cast(torch.Tensor, self.norm(hidden_states, residual)[0])
+-        return final_norm(hidden_states, residual, self.norm)
++            out = cast(torch.Tensor, self.norm(hidden_states))
++        elif mlp_reduced:
++            out = cast(torch.Tensor, self.norm(hidden_states, residual)[0])
++        else:
++            out = final_norm(hidden_states, residual, self.norm)
++        if aux_hidden_states:
++            return out, aux_hidden_states  # type: ignore[return-value]
++        return out
+ 
++    def _bind_next_norms(self) -> None:
++        """Hand each slot's MoE the norm after it. A decode MoE may apply the
++        next slot's input RMSNorm, except where a region boundary transforms
++        the stream in between, and at decode sizes leaves its output open
++        (`MoEOutput` / `MoEPartials`) for that norm's fused boundary
++        (`run_mlp`). The MoE right before an aux hidden state tap gets no norm
++        and finalizes its output, as `_stream` reads the stream there; at a
++        region boundary the region entry reduces the open output before the
++        tap, so those MoEs keep it. Plain references, not submodules: a
++        registered alias would come first in named_parameters() and hide the
++        norm's name from a later weight update."""
++        layout = self.loop_layout
++        aux = set(self.aux_hidden_state_layers)
++        for slot in range(self.start_layer, self.end_layer - 1):
++            layer, nxt = self.layers[slot], self.layers[slot + 1]
++            if slot + 1 not in layout.region_boundaries:
++                layer.__dict__["_glm_loop_next_norm"] = (
++                    None if slot + 1 in aux else nxt.input_layernorm
++                )
++                nxt._prev_mlp_reduced = getattr(layer, "mlp_output_reduced", False)
++            else:
++                # Only the specialized decode's fused region entry.
++                layer.__dict__["_glm_loop_region_norm"] = nxt.input_layernorm
++        if layout.coda_layers and self.pp_last:
++            # Aux id `effective_layers` is the final norm's input.
++            last = self.layers[layout.effective_layers - 1]
++            last.__dict__["_glm_loop_region_norm"] = (
++                None if layout.effective_layers in aux else self.norm
++            )
++        self._next_norms_bound = True
++
++    def _stream(
++        self,
++        hidden_states: torch.Tensor,
++        residual: torch.Tensor | None,
++        mlp_reduced: bool,
++    ) -> torch.Tensor:
++        """The residual stream that enters the next slot (or the final norm),
++        as a new tensor: the next layer may update its inputs in place. Aux
++        hidden state id i is this stream at slot i, so at a region boundary it
++        is the committed (post-beta) stream; id `effective_layers` is the input
++        of the final norm."""
++        if residual is None:
++            return hidden_states.clone()
++        if _normed[0] is hidden_states:
++            # A decode-sized MoE already added it into `residual` and applied
++            # the next slot's input norm to `hidden_states`.
++            return residual.clone()
++        if not isinstance(hidden_states, torch.Tensor):
++            raise TypeError(
++                "GLM Loop aux hidden state: the layer before the tap left its "
++                f"MoE output open ({type(hidden_states).__name__}); "
++                "_bind_next_norms should have kept it finalized"
++            )
++        if not mlp_reduced:
++            # Layer outputs are left un-reduced for the next fused norm.
++            hidden_states = tensor_model_parallel_all_reduce(hidden_states)
++        return hidden_states + residual
++
+     def _enter_region(
+         self,
+         slot: int,
+@@ -771,6 +824,21 @@
+ 
+ class GlmLoopForCausalLM(GlmMoeDsaForCausalLM, GlmLoopTextMRoPE):
+     model_cls = GlmLoopModel
++
++    def set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
++        # Effective slot ids, 0 to `effective_layers` (the final norm's input).
++        # The forward returns them in slot order, so they must be ascending.
++        effective = cast(GlmLoopModel, self.model).loop_layout.effective_layers
++        if list(layers) != sorted(set(layers)) or not all(
++            0 <= i <= effective for i in layers
++        ):
++            raise ValueError(
++                f"aux hidden state layers must be ascending ids in 0..{effective}, "
++                f"got {layers}"
++            )
++        super().set_aux_hidden_state_layers(layers)
++        # The MoEs before the taps finalize their outputs (`_bind_next_norms`).
++        cast(GlmLoopModel, self.model)._next_norms_bound = False
+ 
+     def set_moe_parameters(self):
+         self.num_expert_groups = self.config.n_group
+diff -ru -x * /private/tmp/claude-501/s/606897311448/scratchpad/glm54_engine/vllm/vllm/models/glm_loop/nvidia/ops/mega_moe_mx.py /Users/clawdbot/.openclaw/workspace/research/glm54_int4int8_1223/engine/image_src/vllm/models/glm_loop/nvidia/ops/mega_moe_mx.py
+--- /private/tmp/claude-501/s/606897311448/scratchpad/glm54_engine/vllm/vllm/models/glm_loop/nvidia/ops/mega_moe_mx.py	2026-12-23 11:52:01
++++ /Users/clawdbot/.openclaw/workspace/research/glm54_int4int8_1223/engine/image_src/vllm/models/glm_loop/nvidia/ops/mega_moe_mx.py	2026-12-22 23:29:29
+@@ -1644,7 +1644,11 @@
+         return self._key(tokens) in _compiled
+ 
+     def warmup(self) -> None:
+-        """Compile every token count (outside graph capture)."""
++        """Compile every token count (outside graph capture).
++
++        Runs in the model-level post-load hook, which the model loader calls
++        under the model's default dtype (BF16): the logits name their FP32
++        dtype, as `__call__` takes them."""
+         device = self.w13.device
+         for tokens in range(1, self.MAX_TOKENS + 1):
+             self(
+@@ -1652,7 +1656,7 @@
+                 torch.full(
+                     (tokens, HIDDEN // 32), 127, dtype=torch.uint8, device=device
+                 ),
+-                torch.zeros(tokens, EXPERTS, device=device),
++                torch.zeros(tokens, EXPERTS, dtype=torch.float32, device=device),
+             )
+ 
+     def __call__(
+Only in /private/tmp/claude-501/s/606897311448/scratchpad/glm54_engine/vllm/vllm/models/inkling2/nvidia/ops: trtllm_bmm.cu
+Only in /private/tmp/claude-501/s/606897311448/scratchpad/glm54_engine/vllm/vllm: py.typed
+Only in /Users/clawdbot/.openclaw/workspace/research/glm54_int4int8_1223/engine/image_src/vllm/third_party: deep_gemm
+Only in /private/tmp/claude-501/s/606897311448/scratchpad/glm54_engine/vllm/vllm/third_party/flash_linear_attention: LICENSE
+Only in /Users/clawdbot/.openclaw/workspace/research/glm54_int4int8_1223/engine/image_src/vllm/third_party/flashmla: flash_mla_interface.py
+Only in /Users/clawdbot/.openclaw/workspace/research/glm54_int4int8_1223/engine/image_src/vllm/third_party: fmha_sm100
+Only in /Users/clawdbot/.openclaw/workspace/research/glm54_int4int8_1223/engine/image_src/vllm/third_party: tml_fa4
+Only in /Users/clawdbot/.openclaw/workspace/research/glm54_int4int8_1223/engine/image_src/vllm/third_party: triton_kernels
+Only in /private/tmp/claude-501/s/606897311448/scratchpad/glm54_engine/vllm/vllm/transformers_utils/chat_templates: template_basic.jinja
+Only in /private/tmp/claude-501/s/606897311448/scratchpad/glm54_engine/vllm/vllm/transformers_utils/chat_templates: template_blip2.jinja
+Only in /private/tmp/claude-501/s/606897311448/scratchpad/glm54_engine/vllm/vllm/transformers_utils/chat_templates: template_chatml.jinja
+Only in /private/tmp/claude-501/s/606897311448/scratchpad/glm54_engine/vllm/vllm/transformers_utils/chat_templates: template_clip.jinja
+Only in /private/tmp/claude-501/s/606897311448/scratchpad/glm54_engine/vllm/vllm/transformers_utils/chat_templates: template_deepseek_ocr.jinja
+Only in /private/tmp/claude-501/s/606897311448/scratchpad/glm54_engine/vllm/vllm/transformers_utils/chat_templates: template_deepseek_vl2.jinja
+Only in /private/tmp/claude-501/s/606897311448/scratchpad/glm54_engine/vllm/vllm/transformers_utils/chat_templates: template_kimi_audio.jinja
+Only in /private/tmp/claude-501/s/606897311448/scratchpad/glm54_engine/vllm/vllm/transformers_utils/chat_templates: template_minicpmv45.jinja
+Only in /private/tmp/claude-501/s/606897311448/scratchpad/glm54_engine/vllm/vllm/transformers_utils/chat_templates: template_openvla.jinja
+Only in /private/tmp/claude-501/s/606897311448/scratchpad/glm54_engine/vllm/vllm/transformers_utils/chat_templates: template_shieldgemma2.jinja
+Only in /private/tmp/claude-501/s/606897311448/scratchpad/glm54_engine/vllm/vllm/transformers_utils/chat_templates: template_siglip.jinja
+Only in /private/tmp/claude-501/s/606897311448/scratchpad/glm54_engine/vllm/vllm/utils: numa_wrapper.sh
+diff -ru -x * /private/tmp/claude-501/s/606897311448/scratchpad/glm54_engine/vllm/vllm/v1/attention/backends/mla/flashmla_sparse.py /Users/clawdbot/.openclaw/workspace/research/glm54_int4int8_1223/engine/image_src/vllm/v1/attention/backends/mla/flashmla_sparse.py
+--- /private/tmp/claude-501/s/606897311448/scratchpad/glm54_engine/vllm/vllm/v1/attention/backends/mla/flashmla_sparse.py	2026-12-23 11:52:01
++++ /Users/clawdbot/.openclaw/workspace/research/glm54_int4int8_1223/engine/image_src/vllm/v1/attention/backends/mla/flashmla_sparse.py	2026-12-22 23:29:29
+@@ -837,6 +837,8 @@
+ 
+         self.pcp_dcp_kv_gather = False
+         self.fp8_use_mixed_batch = False
++        # Set only when the BF16 prefill workspace is reserved below.
++        self.prefill_workspace_shape: tuple[int, int] | None = None
+         self.workspace_specs: list[tuple[tuple[int, ...], torch.dtype]] = [
+             (q_concat_shape, torch.bfloat16)
+         ]
+@@ -1501,6 +1503,7 @@
+             softmax_scale=self.softmax_scale,
+             topk_length=topk_length,
+             enable_batch_invariant=envs.VLLM_BATCH_INVARIANT,
++            # Only FlashMLA builds with continuous-scale decode take it.
+             **({"fp32_kv_scales": True} if self.fp32_kv_scales else {}),
+         )
+ 
+diff -ru -x * /private/tmp/claude-501/s/606897311448/scratchpad/glm54_engine/vllm/vllm/v1/attention/ops/flashmla.py /Users/clawdbot/.openclaw/workspace/research/glm54_int4int8_1223/engine/image_src/vllm/v1/attention/ops/flashmla.py
+--- /private/tmp/claude-501/s/606897311448/scratchpad/glm54_engine/vllm/vllm/v1/attention/ops/flashmla.py	2026-12-23 11:52:01
++++ /Users/clawdbot/.openclaw/workspace/research/glm54_int4int8_1223/engine/image_src/vllm/v1/attention/ops/flashmla.py	2026-12-22 23:29:29
+@@ -2,8 +2,6 @@
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ # adapted from: https://github.com/deepseek-ai/FlashMLA/blob/main/flash_mla/flash_mla_interface.py
+ 
+-import inspect
+-
+ import torch
+ 
+ from vllm.logger import init_logger
+@@ -95,13 +93,7 @@
+         flash_mla_with_kvcache,
+         get_mla_metadata,
+     )
+-
+-    # FP8 sparse decode with FP32 (not power-of-two) KV scales, in newer builds.
+-    flashmla_supports_fp32_kv_scales = (
+-        "fp32_kv_scales" in inspect.signature(flash_mla_with_kvcache).parameters
+-    )
+ else:
+-    flashmla_supports_fp32_kv_scales = False
+ 
+     class FlashMLASchedMeta:  # type: ignore[no-redef]
+         pass
+diff -ru -x * /private/tmp/claude-501/s/606897311448/scratchpad/glm54_engine/vllm/vllm/v1/core/kv_cache_coordinator.py /Users/clawdbot/.openclaw/workspace/research/glm54_int4int8_1223/engine/image_src/vllm/v1/core/kv_cache_coordinator.py
+--- /private/tmp/claude-501/s/606897311448/scratchpad/glm54_engine/vllm/vllm/v1/core/kv_cache_coordinator.py	2026-12-23 11:52:01
++++ /Users/clawdbot/.openclaw/workspace/research/glm54_int4int8_1223/engine/image_src/vllm/v1/core/kv_cache_coordinator.py	2026-12-22 23:29:29
+@@ -229,6 +229,7 @@
+         num_external_computed_tokens: int,
+         num_tokens_main_model: int,
+         skip_zeroing_group_ids: tuple[int, ...] = (),
++        num_request_tokens: int | None = None,
+     ) -> None:
+         """Add the new computed blocks to the request. Optionally allocate new
+             blocks for external computed tokens (if any).
+@@ -242,6 +243,8 @@
+             num_tokens_main_model: The target-token end of this step.
+             skip_zeroing_group_ids: Groups whose external-token blocks are
+                 written by an async load and must not be zeroed.
++            num_request_tokens: The request's length, which bounds the blocks
++                a hit needs.
+ 
+         """
+         # A running request is already tracked in num_cached_block and won't
+@@ -272,6 +275,7 @@
+                     num_external_computed_tokens,
+                     record_for_zeroing=i not in skip_zeroing_group_ids,
+                     num_tokens_main_model=num_tokens_main_model,
++                    num_request_tokens=num_request_tokens,
+                 )
+ 
+     def allocate_new_blocks(
+diff -ru -x * /private/tmp/claude-501/s/606897311448/scratchpad/glm54_engine/vllm/vllm/v1/core/kv_cache_manager.py /Users/clawdbot/.openclaw/workspace/research/glm54_int4int8_1223/engine/image_src/vllm/v1/core/kv_cache_manager.py
+--- /private/tmp/claude-501/s/606897311448/scratchpad/glm54_engine/vllm/vllm/v1/core/kv_cache_manager.py	2026-12-23 11:52:01
++++ /Users/clawdbot/.openclaw/workspace/research/glm54_int4int8_1223/engine/image_src/vllm/v1/core/kv_cache_manager.py	2026-12-22 23:29:29
+@@ -663,6 +663,7 @@
+                 num_external_computed_tokens=num_external_computed_tokens,
+                 num_tokens_main_model=num_tokens_main_model,
+                 skip_zeroing_group_ids=skip_zeroing_group_ids,
++                num_request_tokens=request.num_tokens,
+             )
+ 
+         new_blocks = self.coordinator.allocate_new_blocks(
+diff -ru -x * /private/tmp/claude-501/s/606897311448/scratchpad/glm54_engine/vllm/vllm/v1/core/sched/scheduler.py /Users/clawdbot/.openclaw/workspace/research/glm54_int4int8_1223/engine/image_src/vllm/v1/core/sched/scheduler.py
+--- /private/tmp/claude-501/s/606897311448/scratchpad/glm54_engine/vllm/vllm/v1/core/sched/scheduler.py	2026-12-23 11:52:01
++++ /Users/clawdbot/.openclaw/workspace/research/glm54_int4int8_1223/engine/image_src/vllm/v1/core/sched/scheduler.py	2026-12-22 23:29:29
+@@ -7,6 +7,7 @@
+ from dataclasses import replace
+ from typing import Any
+ 
++import vllm.envs as envs
+ from vllm.compilation.cuda_graph import CUDAGraphStat
+ from vllm.config import KVEventsConfig, VllmConfig
+ from vllm.distributed.aux_output_connector.connector import (
+@@ -98,7 +99,10 @@
+ 
+ logger = init_logger(__name__)
+ 
++# Waiting requests whose connector lookups are started ahead each step.
++_LOOKUP_PREFETCH_WINDOW = 64
+ 
++
+ class Scheduler(SchedulerInterface):
+     _encoder_cache_epoch: int = 0
+ 
+@@ -123,6 +127,9 @@
+         self.ec_events_config = vllm_config.ec_events_config
+         self.parallel_config = vllm_config.parallel_config
+         self.collect_stats = collect_stats
++        self.prefill_load_stats = envs.VLLM_PREFILL_LOAD_STATS
++        # External KV tokens of each async load in flight (VLLM_PREFILL_LOAD_STATS).
++        self._prefill_kv_load_tokens: dict[str, int] = {}
+         self.observability_config = vllm_config.observability_config
+         self.spec_decode_metrics_level = (
+             self.observability_config.per_request_spec_decode_metrics
+@@ -288,6 +295,8 @@
+         # KV Connector: requests in process of async KV loading or recving
+         self.finished_recving_kv_req_ids: set[str] = set()
+         self.failed_recving_kv_req_ids: set[str] = set()
++        # Loads the connector reported landed before their step output did.
++        self._early_finished_loads: set[str] = set()
+ 
+         # Grammar compilation failures to finish as per-request errors in
+         # update_from_output.
+@@ -1061,6 +1070,21 @@
+             )
+             assert len(scheduled_loras) <= self.lora_config.max_loras
+ 
++        if self.connector is not None:
++            for req_id in self.connector.take_finished_loads():
++                req = self.requests.get(req_id)
++                # Aborted loads and reloads still owed an earlier load's report
++                # are left to the step output.
++                if (
++                    req is not None
++                    and req.status == RequestStatus.WAITING_FOR_REMOTE_KVS
++                    and req_id not in self.finished_recving_kv_req_ids
++                    and req_id not in self._early_finished_loads
++                ):
++                    self.finished_recving_kv_req_ids.add(req_id)
++                    self._set_kv_fetch_stage(req, KV_FETCH_COMPLETED_WAITING)
++                    self._early_finished_loads.add(req_id)
++
+         # Next, schedule the WAITING requests.
+         if not preempted_reqs and self._pause_state != PauseState.PAUSED_ALL:
+             if self.cache_aware_window and not defer_prefills:
+@@ -1613,6 +1637,10 @@
+                             request, num_computed_tokens
+                         )
+                     self._reserve_parked(request)
++                    if self.prefill_load_stats:
++                        self._prefill_kv_load_tokens[request_id] = (
++                            num_external_computed_tokens
++                        )
+                     self._set_kv_fetch_stage(request, KV_FETCH_IN_PROGRESS)
+                     skip_request(request_queue)
+                     continue
+@@ -1686,6 +1714,20 @@
+                 self.waiting.prepend_requests(step_skipped_waiting)
+             if step_skipped_async_kv:
+                 self.async_kv_waiting.prepend_requests(step_skipped_async_kv)
++            if self.connector is not None and self._pause_state == PauseState.UNPAUSED:
++                # Look up the next waiting requests ahead of the steps that
++                # reach them.
++                self.connector.prefetch_lookups(
++                    itertools.islice(
++                        (
++                            r
++                            for r in self.waiting
++                            if r.num_computed_tokens == 0
++                            and not r.skip_reading_external_kv
++                        ),
++                        _LOOKUP_PREFETCH_WINDOW,
++                    )
++                )
+ 
+             # DP prefill balancing: on a step that admitted prefills (release),
+             # record whether it was capacity-bound.
+@@ -2727,11 +2769,26 @@
+         error_req_ids.update(self.encoder_cache_mismatch_reqs)
+         self.encoder_cache_mismatch_reqs.clear()
+         if failed_kv_load_req_ids and not self.recompute_kv_load_failures:
++            # A fresh attempt runs the prefill again.
++            kv_load_error = RequestError(
++                code="kv_load_failed",
++                message="Failed to load the request's KV cache from its remote source.",
++                retryable=True,
++            )
++            for req_id in failed_kv_load_req_ids:
++                request_errors.setdefault(req_id, kv_load_error)
+             error_req_ids.update(failed_kv_load_req_ids)
+         if self.ec_connector is not None:
+             # An encoder input the connector can no longer obtain. Failing is
+             # retryable: re-issuing the request re-runs the encode.
+-            error_req_ids.update(self.ec_connector.take_unavailable_requests())
++            encoder_input_error = RequestError(
++                code="encoder_input_unavailable",
++                message="An encoder input of the request is no longer available.",
++                retryable=True,
++            )
++            for req_id in self.ec_connector.take_unavailable_requests():
++                request_errors.setdefault(req_id, encoder_input_error)
++                error_req_ids.add(req_id)
+ 
+         if error_req_ids:
+             error_reqs = self.finish_requests(
+@@ -3304,6 +3361,7 @@
+     ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+         assert request.is_finished()
+ 
++        self._prefill_kv_load_tokens.pop(request.request_id, None)
+         if self.aux_output_connector is not None:
+             self.aux_output_connector.request_finished(request)
+         self._inflight_prefills.discard(request)
+@@ -3586,12 +3644,29 @@
+         queued_workload = None
+         if self.queued_workload_tally is not None:
+             queued_workload = self.queued_workload_tally.summary()
++        prefill_reqs = prefill_tokens = kv_load_tokens = uncached_tokens = None
++        unknown_hit_tokens = pending_load_tokens = None
++        if self.prefill_load_stats:
++            (
++                prefill_reqs,
++                prefill_tokens,
++                kv_load_tokens,
++                uncached_tokens,
++                unknown_hit_tokens,
++                pending_load_tokens,
++            ) = self._outstanding_prefill()
+         return SchedulerStats(
+             num_running_reqs=num_running,
+             num_waiting_reqs=num_waiting - num_deferred,
+             num_skipped_waiting_reqs=num_deferred,
+             num_preempted_reqs=num_preempted_reqs,
+             num_kv_fetch_reqs_by_stage=self._kv_fetch_counts.copy(),
++            num_outstanding_prefill_reqs=prefill_reqs,
++            num_outstanding_prefill_tokens=prefill_tokens,
++            num_outstanding_kv_load_tokens=kv_load_tokens,
++            num_uncached_prefill_tokens=uncached_tokens,
++            num_unknown_hit_prompt_tokens=unknown_hit_tokens,
++            num_pending_kv_load_tokens=pending_load_tokens,
+             kv_cache_usage=self.kv_cache_manager.usage,
+             prefix_cache_stats=prefix_cache_stats,
+             connector_prefix_cache_stats=connector_prefix_cache_stats,
+@@ -3604,6 +3679,80 @@
+             queued_workload=queued_workload,
+         )
+ 
++    def _outstanding_prefill(self) -> tuple[int, int, int, int, int, int]:
++        """Return sized (requests, compute tokens, load tokens) work, the
++        compute tokens of all prefills (unscheduled waiting requests included),
++        the prompt tokens of unscheduled requests whose external hit is unknown,
++        and the external KV tokens still to load (sized loads plus the known
++        hits of unscheduled requests).
++
++        Unscheduled requests use known external hits, or the full prompt when
++        unknown, without probing HBM. Both compute counts account for bounded
++        replay. The queues partition the waiting requests (deferred_waiting is
++        a subset of them, not a separate queue).
++        """
++        reqs = tokens = load_tokens = unsched_tokens = 0
++        unknown_hit_tokens = unsched_load_tokens = 0
++        for request in self.running:
++            remaining = request.num_prompt_tokens - request.num_computed_tokens
++            if remaining > 0:
++                reqs += 1
++                tokens += remaining
++        for queue in (
++            self.waiting,
++            self.kv_holding_waiting,
++            self.async_kv_waiting,
++        ):
++            for request in queue:
++                load_done = request.request_id in self.finished_recving_kv_req_ids
++                loading = (
++                    request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
++                    and not load_done
++                )
++                if not loading and request.num_computed_tokens == 0:
++                    hit: int | None = 0
++                    if (
++                        self.connector is not None
++                        and not request.skip_reading_external_kv
++                    ):
++                        hit = self.connector.get_known_external_hit_tokens(request)
++                    if hit is None:
++                        unknown_hit_tokens += request.num_prompt_tokens
++                        unsched_tokens += request.num_prompt_tokens
++                        continue
++                    unsched_load_tokens += min(hit, request.num_prompt_tokens)
++                    if self.prefix_replay_tokens:
++                        hit -= hit % self.block_size
++                        hit = max(hit - self.prefix_replay_tokens, 0)
++                    unsched_tokens += max(request.num_prompt_tokens - hit, 0)
++                    continue
++                reqs += 1
++                computed = request.num_computed_tokens
++                if request.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
++                    # Promotion (_update_waiting_for_remote_kv) rewinds the
++                    # cached prefix before prefill runs: DSV41 SWA bounded
++                    # replay recomputes the hit's last window unless the load
++                    # carried it; otherwise a full prompt hit recomputes its
++                    # last token.
++                    if self.prefix_replay_tokens and not (
++                        request.request_id not in self.failed_recving_kv_req_ids
++                        and self._load_restores_replay_window(request)
++                    ):
++                        computed -= min(self.prefix_replay_tokens, computed)
++                    elif computed == request.num_tokens:
++                        computed -= 1
++                tokens += max(request.num_prompt_tokens - computed, 0)
++                if loading:
++                    load_tokens += self._prefill_kv_load_tokens[request.request_id]
++        return (
++            reqs,
++            tokens,
++            load_tokens,
++            tokens + unsched_tokens,
++            unknown_hit_tokens,
++            load_tokens + unsched_load_tokens,
++        )
++
+     def make_spec_decoding_stats(
+         self,
+         spec_decoding_stats: SpecDecodingStats | None,
+@@ -3798,6 +3947,7 @@
+         """
+         assert self.connector is not None
+ 
++        self._prefill_kv_load_tokens.pop(request.request_id, None)
+         load_failed = request.request_id in self.failed_recving_kv_req_ids
+         if load_failed:
+             # Request had KV load failures; num_computed_tokens was already
+@@ -3894,6 +4044,10 @@
+ 
+         # KV Connector:: update recv and send status from last step.
+         for req_id in kv_connector_output.finished_recving or ():
++            if req_id in self._early_finished_loads:
++                # Handled when the connector reported it early.
++                self._early_finished_loads.discard(req_id)
++                continue
+             logger.debug("Finished recving KV transfer for request %s", req_id)
+             assert req_id in self.requests
+             req = self.requests[req_id]
+diff -ru -x * /private/tmp/claude-501/s/606897311448/scratchpad/glm54_engine/vllm/vllm/v1/core/single_type_kv_cache_manager.py /Users/clawdbot/.openclaw/workspace/research/glm54_int4int8_1223/engine/image_src/vllm/v1/core/single_type_kv_cache_manager.py
+--- /private/tmp/claude-501/s/606897311448/scratchpad/glm54_engine/vllm/vllm/v1/core/single_type_kv_cache_manager.py	2026-12-23 11:52:01
++++ /Users/clawdbot/.openclaw/workspace/research/glm54_int4int8_1223/engine/image_src/vllm/v1/core/single_type_kv_cache_manager.py	2026-12-22 23:29:29
+@@ -445,6 +445,7 @@
+         num_external_computed_tokens: int,
+         record_for_zeroing: bool = True,
+         num_tokens_main_model: int = 0,
++        num_request_tokens: int | None = None,
+     ) -> None:
+         """Allocate new blocks for external (KV-connector) computed tokens.
+ 
+@@ -460,6 +461,8 @@
+                 the load writes them after this step, which zeroing would race.
+             num_tokens_main_model: The target-token end of the step this load
+                 belongs to, as for `allocate_new_blocks`.
++            num_request_tokens: The request's length, which bounds the blocks
++                a hit needs, as for `find_longest_cache_hit`.
+ 
+         """
+         num_total_computed_tokens = (
+@@ -479,7 +482,10 @@
+         num_computed_blocks = cdiv(num_total_computed_tokens, self.block_size)
+         # Connectors skip the nulls and load only the backed blocks.
+         num_null_blocks = min(
+-            self._num_unbacked_leading_blocks(num_tokens_main_model),
++            max(
++                self._num_unbacked_leading_blocks(num_tokens_main_model),
++                self._num_unneeded_hit_blocks(num_request_tokens),
++            ),
+             num_computed_blocks,
+         ) - len(req_blocks)
+         req_blocks.extend([self._null_block] * max(num_null_blocks, 0))
+@@ -542,6 +548,11 @@
+         leave null beyond the attention skip."""
+         return 0
+ 
++    def _num_unneeded_hit_blocks(self, num_request_tokens: int | None) -> int:
++        """Leading blocks a hit for a request of `num_request_tokens` tokens
++        does not need, so no connector loads them."""
++        return 0
++
+     @property
+     def records_new_block_ids(self) -> bool:
+         """Whether this manager's new blocks are zeroed by the worker."""
+@@ -1364,7 +1375,8 @@
+     sliding window. A prefix hit at `h` for a request of `L` tokens needs
+     cached blocks only in `[L - sliding_window + 1, h)`: the drafter reads
+     only past the last target token, and everything from `h` on is
+-    recomputed.
++    recomputed. A KV-connector load of such a hit leaves the blocks below
++    that range null, as no connector writes them.
+     """
+ 
+     @dataclass(frozen=True, slots=True)
+@@ -1454,6 +1466,13 @@
+         # Draft steps read only from the tail below the target tokens.
+         return max(num_tokens_main_model - self.tail_tokens, 0) // self.block_size
+ 
++    def _num_unneeded_hit_blocks(self, num_request_tokens: int | None) -> int:
++        # Lookups and loads skip these, so real blocks would stay unwritten,
++        # and caching the hit would publish them.
++        if num_request_tokens is None:
++            return 0
++        return max(num_request_tokens - self.num_retained_tokens, 0) // self.block_size
++
+     def get_num_blocks_to_reserve(self, request_id: str, num_tokens: int) -> int:
+         # The request span bounds short prompts; in-flight tails bound long ones.
+         assert self.max_admission_blocks_per_request is not None
+@@ -1632,6 +1651,7 @@
+         num_external_computed_tokens: int,
+         record_for_zeroing: bool = True,
+         num_tokens_main_model: int = 0,
++        num_request_tokens: int | None = None,
+     ) -> None:
+         self._claim_ring_block(request_id, record_for_zeroing)
+ 
+@@ -2870,6 +2890,7 @@
+         num_external_computed_tokens: int,
+         record_for_zeroing: bool = True,
+         num_tokens_main_model: int = 0,
++        num_request_tokens: int | None = None,
+     ) -> None:
+         # Cross-attention does not use prefix caching / external KV loads.
+         return
+@@ -3010,6 +3031,7 @@
+         num_external_computed_tokens: int,
+         record_for_zeroing: bool = True,
+         num_tokens_main_model: int = 0,
++        num_request_tokens: int | None = None,
+     ) -> None:
+         if num_external_computed_tokens <= 0:
+             return
+@@ -3025,6 +3047,7 @@
+             num_external_computed_tokens,
+             record_for_zeroing,
+             num_tokens_main_model,
++            num_request_tokens,
+         )
+         self.coordinator.update_import_reservation(
+             request_id, len(self.req_to_blocks[request_id])
+@@ -3216,6 +3239,7 @@
+         num_external_computed_tokens: int,
+         record_for_zeroing: bool = True,
+         num_tokens_main_model: int = 0,
++        num_request_tokens: int | None = None,
+     ) -> None:
+         self.require_hot(request_id)
+ 
+@@ -3297,6 +3321,7 @@
+         num_external_computed_tokens: int,
+         record_for_zeroing: bool = True,
+         num_tokens_main_model: int = 0,
++        num_request_tokens: int | None = None,
+     ) -> None:
+         """Reserve a writable final page; earlier imported pages stay on host."""
+         assert num_external_computed_tokens > 0
+diff -ru -x * /private/tmp/claude-501/s/606897311448/scratchpad/glm54_engine/vllm/vllm/v1/engine/__init__.py /Users/clawdbot/.openclaw/workspace/research/glm54_int4int8_1223/engine/image_src/vllm/v1/engine/__init__.py
+--- /private/tmp/claude-501/s/606897311448/scratchpad/glm54_engine/vllm/vllm/v1/engine/__init__.py	2026-12-23 11:52:01
++++ /Users/clawdbot/.openclaw/workspace/research/glm54_int4int8_1223/engine/image_src/vllm/v1/engine/__init__.py	2026-12-22 23:29:29
+@@ -4,7 +4,7 @@
+ import enum
+ import time
+ from collections.abc import Mapping
+-from dataclasses import dataclass
++from dataclasses import dataclass, field
+ from typing import TYPE_CHECKING, Any, Literal
+ 
+ import msgspec
+@@ -178,6 +178,22 @@
+     # total, for frontends without a VllmConfig (the Rust frontend). Set
+     # without chunked prefill, when they are all encoded in one step.
+     max_mm_embeds_per_request: int | None = None
++    # P/D pairing facts, for frontends that pair prefill and decode workers
++    # by KV layout (vllm-rs `Control.GetServerInfo`).
++    # kv_transfer_config.kv_connector, when a KV connector is configured.
++    kv_connector: str | None = None
++    # MultiConnector's child connector names, in configuration order.
++    kv_child_connectors: list[str] = field(default_factory=list)
++    # kv_transfer_config.kv_role.
++    kv_role: str | None = None
++    # kv_transfer_config.engine_id as configured, without the per-DP-rank
++    # suffix run_engine_core appends.
++    kv_engine_id: str | None = None
++    # cache_config.cache_dtype.
++    kv_cache_dtype: str = "auto"
++    # The attention backend the workers selected; None for attention-free
++    # models.
++    attention_backend: str | None = None
+ 
+ 
+ class EngineCoreRequest(
+diff -ru -x * /private/tmp/claude-501/s/606897311448/scratchpad/glm54_engine/vllm/vllm/v1/engine/core.py /Users/clawdbot/.openclaw/workspace/research/glm54_int4int8_1223/engine/image_src/vllm/v1/engine/core.py
+--- /private/tmp/claude-501/s/606897311448/scratchpad/glm54_engine/vllm/vllm/v1/engine/core.py	2026-12-23 11:52:01
++++ /Users/clawdbot/.openclaw/workspace/research/glm54_int4int8_1223/engine/image_src/vllm/v1/engine/core.py	2026-12-22 23:29:29
+@@ -145,6 +145,9 @@
+         self._checkpoint_error: str | None = None
+         # Whether the workers' extensible KV cache holds nothing to keep.
+         self._kv_cache_reclaimable = False
++        # The attention backend the workers selected, set once the KV cache
++        # layout is resolved; reported in the ready response for P/D pairing.
++        self.attention_backend_name: str | None = None
+ 
+         # plugins need to be loaded at the engine/scheduler level too
+         from vllm.plugins import load_general_plugins
+@@ -327,6 +330,10 @@
+             layout.name, vllm_config.parallel_config.cp_kv_cache_interleave_size
+         )
+ 
++        # Resolved on the workers, whose model layers select the backend;
++        # reported in the ready response for P/D pairing.
++        self.attention_backend_name = self.model_executor.get_attn_backend_name()
++
+         has_kv_cache = any(layer_configs)
+         if has_kv_cache:
+             if envs.VLLM_ELASTIC_EP_SCALE_UP_LAUNCH:
+@@ -2063,7 +2070,15 @@
+             "[shutdown] EngineCore: rejecting new request request_id=%s",
+             request.request_id,
+         )
+-        self._send_abort_outputs_to_client([request.request_id], request.client_index)
++        # Nothing ran, so another engine can take the request as is.
++        error = RequestError(
++            code="engine_shutting_down",
++            message="The engine is shutting down. Please retry on another server.",
++            retryable=True,
++        )
++        self._send_finish_outputs_to_client(
++            [request.request_id], request.client_index, FinishReason.ERROR, error
++        )
+         return True
+ 
+     def _reject_add_while_paused(self, request: Request) -> bool:
+@@ -2166,6 +2181,28 @@
+         parallel_config = self.vllm_config.parallel_config
+         scheduler_config = self.vllm_config.scheduler_config
+         mm_config = self.vllm_config.model_config.multimodal_config
++        kv_connector = None
++        kv_child_connectors: list[str] = []
++        kv_role = None
++        kv_engine_id = None
++        kv_transfer_config = self.vllm_config.kv_transfer_config
++        if kv_transfer_config is not None and kv_transfer_config.kv_connector:
++            kv_connector = kv_transfer_config.kv_connector
++            if kv_connector == "MultiConnector":
++                kv_child_connectors = [
++                    child["kv_connector"]
++                    for child in kv_transfer_config.kv_connector_extra_config.get(
++                        "connectors", []
++                    )
++                ]
++            kv_role = kv_transfer_config.kv_role
++            kv_engine_id = kv_transfer_config.engine_id
++            if kv_engine_id is not None and (
++                parallel_config.data_parallel_size > 1 or self.engine_index > 0
++            ):
++                # run_engine_core appends "_dp{dp_rank}" so each DP rank gets
++                # a unique engine_id; report the value as configured.
++                kv_engine_id = kv_engine_id.removesuffix(f"_dp{self.engine_index}")
+         return EngineCoreReadyResponse(
+             max_model_len=self.vllm_config.model_config.max_model_len,
+             num_gpu_blocks=self.vllm_config.cache_config.num_gpu_blocks or 0,
+@@ -2233,6 +2270,12 @@
+             max_mm_embeds_per_request=getattr(
+                 self.scheduler, "max_mm_embeds_per_request", None
+             ),
++            kv_connector=kv_connector,
++            kv_child_connectors=kv_child_connectors,
++            kv_role=kv_role,
++            kv_engine_id=kv_engine_id,
++            kv_cache_dtype=str(self.vllm_config.cache_config.cache_dtype),
++            attention_backend=self.attention_backend_name,
+         )
+ 
+     def process_input_sockets(
+diff -ru -x * /private/tmp/claude-501/s/606897311448/scratchpad/glm54_engine/vllm/vllm/v1/executor/abstract.py /Users/clawdbot/.openclaw/workspace/research/glm54_int4int8_1223/engine/image_src/vllm/v1/executor/abstract.py
+--- /private/tmp/claude-501/s/606897311448/scratchpad/glm54_engine/vllm/vllm/v1/executor/abstract.py	2026-12-23 11:52:01
++++ /Users/clawdbot/.openclaw/workspace/research/glm54_int4int8_1223/engine/image_src/vllm/v1/executor/abstract.py	2026-12-22 23:29:29
+@@ -211,6 +211,12 @@
+         """Layouts each worker's backends support, most preferred first."""
+         return self.collective_rpc("get_supported_kv_cache_layouts")
+ 
++    def get_attn_backend_name(self) -> str | None:
++        """The attention backend the driver worker selected, or None for an
++        attention-free model."""
++        names: list[str | None] = self.collective_rpc("get_attn_backend_name")
++        return names[0] if names else None
++
+     def set_kv_cache_layout(
+         self, layout_name: str, cp_kv_cache_interleave_size: int
+     ) -> None:
+diff -ru -x * /private/tmp/claude-501/s/606897311448/scratchpad/glm54_engine/vllm/vllm/v1/metrics/loggers.py /Users/clawdbot/.openclaw/workspace/research/glm54_int4int8_1223/engine/image_src/vllm/v1/metrics/loggers.py
+--- /private/tmp/claude-501/s/606897311448/scratchpad/glm54_engine/vllm/vllm/v1/metrics/loggers.py	2026-12-23 11:52:01
++++ /Users/clawdbot/.openclaw/workspace/research/glm54_int4int8_1223/engine/image_src/vllm/v1/metrics/loggers.py	2026-12-22 23:29:29
+@@ -558,6 +558,40 @@
+             gauge_scheduler_waiting, per_engine_labelvalues
+         )
+ 
++        # Opt-in prefill load for work-aware prefill routing; see
++        # SchedulerStats.num_outstanding_prefill_tokens. Only registered when
++        # VLLM_PREFILL_LOAD_STATS=1, so the fields stay absent otherwise.
++        self.gauge_outstanding_prefill_tokens: dict[int, Gauge] | None = None
++        self.gauge_uncached_prefill_tokens: dict[int, Gauge] | None = None
++        if envs.VLLM_PREFILL_LOAD_STATS:
++            gauge_outstanding_prefill_tokens = self._gauge_cls(
++                name="vllm:num_outstanding_prefill_tokens",
++                documentation=(
++                    "Uncached prompt tokens still to compute for prefills "
++                    "the scheduler has sized (running, loading external KV, "
++                    "or loaded and waiting)."
++                ),
++                multiprocess_mode="mostrecent",
++                labelnames=labelnames,
++            )
++            self.gauge_outstanding_prefill_tokens = create_metric_per_engine(
++                gauge_outstanding_prefill_tokens, per_engine_labelvalues
++            )
++            gauge_uncached_prefill_tokens = self._gauge_cls(
++                name="vllm:num_uncached_prefill_tokens",
++                documentation=(
++                    "Uncached prompt tokens still to compute across all "
++                    "prefills: num_outstanding_prefill_tokens plus waiting "
++                    "requests not yet scheduled, estimated as full prompt "
++                    "minus the connector's known external hit."
++                ),
++                multiprocess_mode="mostrecent",
++                labelnames=labelnames,
++            )
++            self.gauge_uncached_prefill_tokens = create_metric_per_engine(
++                gauge_uncached_prefill_tokens, per_engine_labelvalues
++            )
++
+         gauge_waiting_by_reason = self._gauge_cls(
+             name="vllm:num_requests_waiting_by_reason",
+             documentation=(
+@@ -1180,6 +1214,21 @@
+                     scheduler_stats.num_kv_fetch_reqs_by_stage.get(stage, 0)
+                 )
+             self.gauge_kv_cache_usage[engine_idx].set(scheduler_stats.kv_cache_usage)
++
++            if (
++                self.gauge_outstanding_prefill_tokens is not None
++                and scheduler_stats.num_outstanding_prefill_tokens is not None
++            ):
++                self.gauge_outstanding_prefill_tokens[engine_idx].set(
++                    scheduler_stats.num_outstanding_prefill_tokens
++                )
++            if (
++                self.gauge_uncached_prefill_tokens is not None
++                and scheduler_stats.num_uncached_prefill_tokens is not None
++            ):
++                self.gauge_uncached_prefill_tokens[engine_idx].set(
++                    scheduler_stats.num_uncached_prefill_tokens
++                )
+ 
+             self.counter_prefix_cache_queries[engine_idx].inc(
+                 scheduler_stats.prefix_cache_stats.queries
+diff -ru -x * /private/tmp/claude-501/s/606897311448/scratchpad/glm54_engine/vllm/vllm/v1/metrics/stats.py /Users/clawdbot/.openclaw/workspace/research/glm54_int4int8_1223/engine/image_src/vllm/v1/metrics/stats.py
+--- /private/tmp/claude-501/s/606897311448/scratchpad/glm54_engine/vllm/vllm/v1/metrics/stats.py	2026-12-23 11:52:01
++++ /Users/clawdbot/.openclaw/workspace/research/glm54_int4int8_1223/engine/image_src/vllm/v1/metrics/stats.py	2026-12-22 23:29:29
+@@ -237,6 +237,33 @@
+ 
+     num_kv_fetch_reqs_by_stage: dict[str, int] = field(default_factory=dict)
+ 
++    # Outstanding prefill work whose size the scheduler knows: requests running a
++    # prefill, loading external KV, or loaded and waiting (not requests before their
++    # first scheduling pass, whose external prefix hit is still unknown here). Lets a
++    # router balance prefill workers by compute left rather than by request count.
++    # None unless VLLM_PREFILL_LOAD_STATS=1.
++    num_outstanding_prefill_reqs: int | None = None
++    # Uncached prompt tokens those requests still have to compute.
++    num_outstanding_prefill_tokens: int | None = None
++    # External (connector) KV tokens still being loaded for them.
++    num_outstanding_kv_load_tokens: int | None = None
++
++    # Uncached prompt tokens still to compute across all prefills:
++    # num_outstanding_prefill_tokens plus the waiting requests before their first
++    # scheduling pass that it skips, each counted as full prompt tokens minus the
++    # connector's known external hit, including bounded replay (full prompt when
++    # unknown). Local prefix-cache (HBM) hits are not subtracted for those.
++    # None unless VLLM_PREFILL_LOAD_STATS=1.
++    num_uncached_prefill_tokens: int | None = None
++    # Prompt tokens of those waiting requests whose external hit is unknown (counted
++    # in full above), so a router can apply its own expected hit rate instead.
++    # None unless VLLM_PREFILL_LOAD_STATS=1.
++    num_unknown_hit_prompt_tokens: int | None = None
++    # External KV tokens still to load: num_outstanding_kv_load_tokens plus the known
++    # external hits of the waiting requests before their first scheduling pass.
++    # None unless VLLM_PREFILL_LOAD_STATS=1.
++    num_pending_kv_load_tokens: int | None = None
++
+     # These are used for internal DP load-balancing.
+     step_counter: int = 0
+     current_wave: int = 0
+diff -ru -x * /private/tmp/claude-501/s/606897311448/scratchpad/glm54_engine/vllm/vllm/v1/worker/gpu/generic_kvp.py /Users/clawdbot/.openclaw/workspace/research/glm54_int4int8_1223/engine/image_src/vllm/v1/worker/gpu/generic_kvp.py
+--- /private/tmp/claude-501/s/606897311448/scratchpad/glm54_engine/vllm/vllm/v1/worker/gpu/generic_kvp.py	2026-12-23 11:52:01
++++ /Users/clawdbot/.openclaw/workspace/research/glm54_int4int8_1223/engine/image_src/vllm/v1/worker/gpu/generic_kvp.py	2026-12-22 23:29:29
+@@ -41,8 +41,10 @@
+ 
+ logger = init_logger(__name__)
+ 
+-# Copy CTAs per rank; more starve the overlapped GEMMs of SMs.
+-_COPY_CTAS = 32
++# Copy CTAs per rank. The copies are bandwidth-bound, and DeepGEMM MegaMoE (a
++# persistent kernel) waits for every SM a copy holds, so more CTAs finish sooner
++# and stall it less. Past 64 they slow the overlapped compute instead.
++_COPY_CTAS = 64
+ 
+ # Ranks each KV cache block is sharded across (1: off).
+ _size = 1
+@@ -474,8 +476,15 @@
+                     )
+                 ):
+                     # Ensure every peer's anchor writeback on self.stream is
+-                    # visible before pulling peer anchor pages.
+-                    self.handle.barrier()
++                    # visible before pulling peer anchor pages. The barrier
++                    # runs on the compute stream: a barrier kernel spinning on
++                    # the side stream can deadlock with DeepGEMM MegaMoE, which
++                    # spins on every SM waiting for its peers, so the side
++                    # stream only issues copies.
++                    with compute:
++                        compute.wait_stream(self.stream)
++                        self.handle.barrier()
++                    self.stream.wait_stream(compute)
+                     self._written_anchors.clear()
+                 own_key: Any = self._layer_windows.get(index, "r") if pull else "w"
+                 entries = [(*e, own_key) for e in self.layers.get(index, [])]
+diff -ru -x * /private/tmp/claude-501/s/606897311448/scratchpad/glm54_engine/vllm/vllm/v1/worker/gpu/model_runner.py /Users/clawdbot/.openclaw/workspace/research/glm54_int4int8_1223/engine/image_src/vllm/v1/worker/gpu/model_runner.py
+--- /private/tmp/claude-501/s/606897311448/scratchpad/glm54_engine/vllm/vllm/v1/worker/gpu/model_runner.py	2026-12-23 11:52:01
++++ /Users/clawdbot/.openclaw/workspace/research/glm54_int4int8_1223/engine/image_src/vllm/v1/worker/gpu/model_runner.py	2026-12-22 23:29:29
+@@ -343,6 +343,8 @@
+             self.supports_mm_inputs,
+             cls=self.pcp_manager_cls,
+         )
++        if self.speculator is not None:
++            self.speculator.pcp_manager = self.pcp_manager
+ 
+         # Pooling models.
+         self.is_pooling_model = self.model_config.runner_type == "pooling"
+@@ -681,11 +683,15 @@
+ 
+     def get_kv_cache_layer_configs(self):
+         configs = get_kv_cache_layer_configs(self.vllm_config)
+-        # A draft running at DCP=1 under a DCP target keeps a replicated cache.
+-        if (
+-            isinstance(self.speculator, DraftModelSpeculator)
+-            and self.speculator.dcp_size == 1
+-            and self.dcp_size > 1
++        # A draft running at DCP=1 under a DCP target keeps a replicated cache,
++        # as does a context-K/V-only drafter under DCP gather (which runs DCP=1
++        # workers): its writes bypass GenericKVP's acquire/release.
++        if isinstance(self.speculator, DraftModelSpeculator) and (
++            (self.speculator.dcp_size == 1 and self.dcp_size > 1)
++            or (
++                get_generic_kvp_size() > 1
++                and getattr(self.speculator, "context_kv_only", False)
++            )
+         ):
+             for name in self.speculator.draft_attn_layer_names & configs.keys():
+                 config = configs[name]
+@@ -818,8 +824,6 @@
+             self.kv_cache_config,
+             self.max_num_reqs,
+         )
+-        if self.speculator is not None:
+-            self.speculator.pcp_manager = self.pcp_manager
+         initialize_mamba_ssu_backend(
+             self.vllm_config.mamba_config,
+             self.kv_cache_config,
+@@ -949,6 +953,7 @@
+         valid_dummy_state_slots: bool = False,
+         randomize_inputs: bool = False,
+         num_active_loras: int | None = None,
++        sizes_kv_cache: bool = False,
+         **kwargs,
+     ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+         if skip_attn and not is_profile:
+@@ -976,6 +981,11 @@
+         # max_num_batched_tokens can exceed num_reqs * max_model_len (e.g.
+         # after auto-fit lowers max_model_len).
+         num_tokens = min(num_tokens, num_reqs * self.max_model_len)
++        num_global_reqs, num_global_tokens = num_reqs, num_tokens
++        if self.pcp_manager is not None:
++            # A dummy batch is staged as one PCP rank's share of the batch.
++            num_tokens = min(num_tokens, pcp.max_num_local_tokens(self.vllm_config))
++            num_reqs = min(num_reqs, num_tokens)
+ 
+         assert num_tokens <= self.max_num_tokens, (
+             f"Dummy run with {num_tokens} tokens exceeds max_num_batched_tokens "
+@@ -1044,6 +1054,22 @@
+         dp_sync_state = self.execute_model_state.dp_sync_state
+         self.execute_model_state = None
+ 
++        assert hidden_states is not None  # Last PP rank always has hidden_states
++        draft_hidden_states = hidden_states
++        if self.pcp_manager is not None and sizes_kv_cache:
++            # As in serving, restore the global batch (all-gather, reorder) for
++            # the drafter and sampler. Only the KV-sizing profile needs it, and
++            # it runs on every PCP rank, which warmups need not.
++            global_batch = InputBatch.make_dummy(
++                num_global_reqs, num_global_tokens, self.input_buffers, is_padding=False
++            )
++            if randomize_inputs:
++                global_batch.input_ids.random_(0, self.vocab_size)
++            self.pcp_manager.stage_profile_restore(global_batch, input_batch)
++            hidden_states, aux_hidden_states, input_batch = (
++                self.pcp_manager.restore_for_sampling(hidden_states, aux_hidden_states)
++            )
++
+         self.step_timing.forward_end()
+ 
+         # dummy run the eagle speculator's propose to ensure DP/EP sync.
+@@ -1057,7 +1083,9 @@
+                 )
+                 mm_inputs = [], all_false
+ 
+-            spec_hidden_states = get_drafter_hidden_states(self.model, hidden_states)
++            spec_hidden_states = get_drafter_hidden_states(
++                self.model, draft_hidden_states
++            )
+             if isinstance(self.sampler, GPUWatermarkSampler):
+                 self.speculator.prepare_watermarking(
+                     self.sampler, input_batch.idx_mapping
+@@ -1144,6 +1172,7 @@
+             skip_attn=True,
+             is_profile=True,
+             randomize_inputs=randomize_inputs,
++            sizes_kv_cache=True,
+         )
+ 
+         # Only run sampler/pooler on last PP rank (non-last ranks return None).
+diff -ru -x * /private/tmp/claude-501/s/606897311448/scratchpad/glm54_engine/vllm/vllm/v1/worker/gpu/pcp_manager.py /Users/clawdbot/.openclaw/workspace/research/glm54_int4int8_1223/engine/image_src/vllm/v1/worker/gpu/pcp_manager.py
+--- /private/tmp/claude-501/s/606897311448/scratchpad/glm54_engine/vllm/vllm/v1/worker/gpu/pcp_manager.py	2026-12-23 11:52:01
++++ /Users/clawdbot/.openclaw/workspace/research/glm54_int4int8_1223/engine/image_src/vllm/v1/worker/gpu/pcp_manager.py	2026-12-22 23:29:29
+@@ -10,9 +10,10 @@
+ from vllm.config import CUDAGraphMode, VllmConfig
+ from vllm.distributed.parallel_state import get_dcp_group, get_pcp_group
+ from vllm.logger import init_logger
++from vllm.utils.math_utils import cdiv
+ from vllm.utils.torch_utils import async_tensor_h2d
+ from vllm.v1.attention.backends.utils import PAD_SLOT_ID, get_dcp_local_seq_lens
+-from vllm.v1.worker.gpu.block_table import BlockTables
++from vllm.v1.worker.gpu.block_table import BlockTables, make_slot_mappings
+ from vllm.v1.worker.gpu.input_batch import (
+     InputBatch,
+     InputBuffers,
+@@ -132,22 +133,19 @@
+         num_kv_cache_groups = (
+             block_tables.num_kv_cache_groups if block_tables is not None else 0
+         )
++        # Slot mappings are computed for the whole global batch before each rank
++        # gathers its share, so this buffer takes the scheduler budget the block
++        # tables were built for, not the rank-local bound in `max_num_tokens`.
+         self._global_batch_slot_mappings = (
+-            torch.empty(
+-                num_kv_cache_groups,
+-                max_num_tokens,
+-                dtype=torch.int64,
+-                device=device,
++            make_slot_mappings(
++                num_kv_cache_groups, block_tables.max_num_batched_tokens, device
+             )
+-            if max_num_tokens is not None and num_kv_cache_groups > 0
++            if block_tables is not None and num_kv_cache_groups > 0
+             else None
+         )
+         self._gathered_kv_slot_mappings = (
+-            torch.empty(
+-                num_kv_cache_groups,
+-                max_num_tokens * pcp_world_size,
+-                dtype=torch.int64,
+-                device=device,
++            make_slot_mappings(
++                num_kv_cache_groups, max_num_tokens * pcp_world_size, device
+             )
+             if max_num_tokens is not None and num_kv_cache_groups > 0
+             else None
+@@ -890,6 +888,23 @@
+             pcp_group.broadcast(logits, src=0)
+             draft_logits.values[idx_mapping] = logits
+ 
++    def stage_profile_restore(
++        self, global_batch: InputBatch, local_batch: InputBatch
++    ) -> None:
++        """Partition a dummy global batch onto a staged dummy local batch, so
++        memory profiling runs the real restores for sampling and draft prefill.
++        """
++        self._global_batch = global_batch
++        self._local_batch = local_batch
++        self._local_gather_idx = torch.arange(
++            local_batch.num_tokens, dtype=torch.int64, device=self.device
++        )
++        num_gathered_rows = local_batch.num_tokens_after_padding * self.pcp_world_size
++        self._hidden_restore_idx = (
++            torch.arange(global_batch.num_tokens, dtype=torch.int64, device=self.device)
++            % num_gathered_rows
++        )
++
+     def restore_for_sampling(
+         self, hidden_states: torch.Tensor, aux_hidden_states: list[torch.Tensor] | None
+     ) -> tuple[torch.Tensor, list[torch.Tensor] | None, InputBatch]:
+@@ -902,6 +917,34 @@
+         return hidden_states, aux_hidden_states, self._global_batch
+ 
+ 
++def max_num_local_tokens(vllm_config: VllmConfig) -> int:
++    """Most tokens one PCP rank's batch holds for any schedule within the token
++    budget (see `PCPManager._iter_rank_chunks`), so per-rank buffers and the
++    profiling batch need not assume the whole budget lands on one rank.
++
++    A sharded prefill of `q` tokens gives each rank two of its `2N` chunks, at
++    most `q / N + 2` tokens. A replicated query (a decode, or under DCP a
++    prefill of at most `(2N - 1)^2` tokens, too short to fill all `2N` chunks)
++    lands whole on every rank.
++    """
++    scheduler_config = vllm_config.scheduler_config
++    parallel_config = vllm_config.parallel_config
++    budget = scheduler_config.max_num_batched_tokens
++    pcp_size = parallel_config.prefill_context_parallel_size
++    if pcp_size <= 1:
++        return budget
++    replicated = 1
++    spec = vllm_config.speculative_config
++    if spec is not None:
++        replicated += spec.num_speculative_tokens + spec.max_num_new_slots_for_drafting
++    if parallel_config.decode_context_parallel_size > 1:
++        replicated = max(replicated, (2 * pcp_size - 1) ** 2)
++    bound = cdiv(budget, pcp_size) + scheduler_config.max_num_seqs * max(replicated, 2)
++    # Graph padding rounds a batch up to at most the largest capture size.
++    capture = vllm_config.compilation_config.max_cudagraph_capture_size or 0
++    return min(budget, max(bound, capture))
++
++
+ def maybe_build_pcp_manager(
+     vllm_config: VllmConfig,
+     device: torch.device,
+@@ -926,7 +969,7 @@
+         device=device,
+         shard_decode_requests=parallel_config.pcp_shard_decode_requests,
+         max_num_reqs=vllm_config.scheduler_config.max_num_seqs,
+-        max_num_tokens=vllm_config.scheduler_config.max_num_batched_tokens,
++        max_num_tokens=max_num_local_tokens(vllm_config),
+         block_tables=block_tables,
+         dcp_world_size=dcp_size,
+         dcp_rank=dcp_rank,
+diff -ru -x * /private/tmp/claude-501/s/606897311448/scratchpad/glm54_engine/vllm/vllm/v1/worker/gpu/spec_decode/dflash/utils.py /Users/clawdbot/.openclaw/workspace/research/glm54_int4int8_1223/engine/image_src/vllm/v1/worker/gpu/spec_decode/dflash/utils.py
+--- /private/tmp/claude-501/s/606897311448/scratchpad/glm54_engine/vllm/vllm/v1/worker/gpu/spec_decode/dflash/utils.py	2026-12-23 11:52:01
++++ /Users/clawdbot/.openclaw/workspace/research/glm54_int4int8_1223/engine/image_src/vllm/v1/worker/gpu/spec_decode/dflash/utils.py	2026-12-22 23:29:29
+@@ -10,6 +10,7 @@
+     get_target_lm_head,
+     maybe_share_target_embed,
+ )
++from vllm.v1.worker.gpu.spec_decode.utils import draft_dbo_schedule
+ 
+ 
+ def load_dflash_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Module:
+@@ -21,10 +22,17 @@
+     speculative_config = vllm_config.speculative_config
+     assert speculative_config is not None
+     draft_model_config = speculative_config.draft_model_config
++    draft_tp = speculative_config.draft_tensor_parallel_size
+     # Select an attention backend that supports the drafter's attention: mixing
+     # a non-causal layer onto a causal-only backend would fail.
+     draft_vllm_config = replace(
+         vllm_config,
++        # draft_tensor_parallel_size=1 replicates the draft on every TP rank.
++        parallel_config=replace(
++            vllm_config.parallel_config,
++            tensor_parallel_size=draft_tp,
++            dbo_schedule=draft_dbo_schedule(vllm_config.parallel_config, draft_tp),
++        ),
+         attention_config=replace(
+             vllm_config.attention_config,
+             use_non_causal=dflash_has_any_non_causal(draft_model_config.hf_config),
+diff -ru -x * /private/tmp/claude-501/s/606897311448/scratchpad/glm54_engine/vllm/vllm/v1/worker/gpu/spec_decode/dflash2/config.py /Users/clawdbot/.openclaw/workspace/research/glm54_int4int8_1223/engine/image_src/vllm/v1/worker/gpu/spec_decode/dflash2/config.py
+--- /private/tmp/claude-501/s/606897311448/scratchpad/glm54_engine/vllm/vllm/v1/worker/gpu/spec_decode/dflash2/config.py	2026-12-23 11:52:01
++++ /Users/clawdbot/.openclaw/workspace/research/glm54_int4int8_1223/engine/image_src/vllm/v1/worker/gpu/spec_decode/dflash2/config.py	2026-12-22 23:29:29
+@@ -9,3 +9,6 @@
+     )
+     # Draft-side watermarking doesn't cover candidate-head drafting yet.
+     supports_watermarking = False
++    # As DSpark: the draft runs at PCP 1 on PCPManager's restored hidden states
++    # (a P/D prefill runs it with prefill_context_kv_only).
++    supports_pcp = True
+diff -ru -x * /private/tmp/claude-501/s/606897311448/scratchpad/glm54_engine/vllm/vllm/v1/worker/gpu/spec_decode/dflash2/speculator.py /Users/clawdbot/.openclaw/workspace/research/glm54_int4int8_1223/engine/image_src/vllm/v1/worker/gpu/spec_decode/dflash2/speculator.py
+--- /private/tmp/claude-501/s/606897311448/scratchpad/glm54_engine/vllm/vllm/v1/worker/gpu/spec_decode/dflash2/speculator.py	2026-12-23 11:52:01
++++ /Users/clawdbot/.openclaw/workspace/research/glm54_int4int8_1223/engine/image_src/vllm/v1/worker/gpu/spec_decode/dflash2/speculator.py	2026-12-22 23:29:29
+@@ -7,6 +7,7 @@
+ 
+ from vllm.config import VllmConfig
+ from vllm.config.compilation import CUDAGraphMode
++from vllm.logger import init_logger
+ from vllm.triton_utils import tl, triton
+ from vllm.v1.worker.gpu.sample.gumbel import gumbel_noised_argmax, spec_step_seed
+ from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
+@@ -15,7 +16,22 @@
+     draft_logits_row,
+ )
+ 
++logger = init_logger(__name__)
+ 
++# The non-candidate columns of a BF16 draft logits cache. The verification on
++# the vocabulary shards (glm_loop/.../vocab_verify.cu) sums the draft
++# distribution over slices of the vocabulary, most of which hold none of the
++# K candidates: it leaves every logit at or below its DRAFT_FLOOR (-1e18) out
++# of the distribution, so this fill never enters its arithmetic. Finite after
++# dividing by any temperature above 1e-18, and its exp relative to any
++# candidate's logit underflows to 0.
++BF16_DRAFT_LOGITS_FILL = -1e20
++
++
++def draft_logits_fill(dtype: torch.dtype) -> float:
++    return BF16_DRAFT_LOGITS_FILL if dtype == torch.bfloat16 else float("-inf")
++
++
+ @triton.jit
+ def _selector_walk_kernel(
+     scores_ptr,
+@@ -92,6 +108,7 @@
+     num_steps: tl.constexpr,
+     top_k: tl.constexpr,
+     BLOCK_K: tl.constexpr,
++    FILL: tl.constexpr,
+ ):
+     flat = tl.program_id(0)
+     req_state = tl.load(req_state_ptr + flat)
+@@ -105,10 +122,12 @@
+     logits_base = (
+         draft_logits_ptr + row * draft_logits_stride_0 + step * draft_logits_stride_1
+     )
+-    tl.store(logits_base + old_token_ids, -float("inf"), mask=mask)
++    cache_dtype = draft_logits_ptr.dtype.element_ty
++    fill = tl.full([BLOCK_K], FILL, tl.float32).to(cache_dtype)
++    tl.store(logits_base + old_token_ids, fill, mask=mask)
+     token_ids = tl.load(candidate_ptr + candidate_base + offsets, mask=mask)
+     scores = tl.load(scores_ptr + candidate_base + offsets, mask=mask)
+-    tl.store(logits_base + token_ids, scores, mask=mask)
++    tl.store(logits_base + token_ids, scores.to(cache_dtype), mask=mask)
+     tl.store(cached_candidate_ptr + cache_base + offsets, token_ids, mask=mask)
+ 
+ 
+@@ -143,6 +162,10 @@
+         candidate_ids = candidate_ids.contiguous()
+         sample_pos = sample_pos.contiguous()
+         idx_mapping = idx_mapping.contiguous()
++        if draft_logits is not None and draft_logits.values.dtype != scores.dtype:
++            # Walk the scores as the cache holds them, so the verification
++            # checks exactly the distribution the drafts were drawn from.
++            scores = scores.to(draft_logits.values.dtype).to(scores.dtype)
+         block_k = triton.next_power_of_2(self.top_k)
+         _selector_walk_kernel[(num_reqs,)](
+             scores.contiguous(),
+@@ -189,6 +212,7 @@
+             num_steps=self.num_steps,
+             top_k=self.top_k,
+             BLOCK_K=block_k,
++            FILL=draft_logits_fill(draft_logits.values.dtype),
+             num_warps=1,
+         )
+ 
+@@ -210,6 +234,41 @@
+         # distribution; -inf because the cache kernel writes only the K
+         # candidates.
+         return torch.float32, -float("inf")
++
++    def keep_vocab_shard_sampling(self, verified_on_shards: bool) -> None:
++        """A target verifying on its LM head's vocabulary shards (GLM Loop's
++        `glm_loop_vocab_verify`) reads the draft logits as BF16
++        `[rows, steps, V]` at the target's vocabulary: cache them so, with a
++        finite fill. `CandidateSampler.sample` then walks the BF16-rounded
++        scores, so the walk and the verification still read the same
++        distribution."""
++        super().keep_vocab_shard_sampling(verified_on_shards)
++        cache = self.draft_logits
++        if (
++            not verified_on_shards
++            or cache is None
++            or cache.row_mapping is not None
++            or cache.vocab_offset is not None
++        ):
++            return
++        vocab_size = self.vllm_config.model_config.get_vocab_size()
++        logger.info(
++            "%s draft logits cached as BF16 [%d, %d, %d]: the target verifies "
++            "on the vocabulary shards.",
++            self._speculator_name,
++            self.max_num_reqs,
++            self.num_speculative_steps,
++            vocab_size,
++        )
++        self.draft_logits = None
++        self.draft_logits = DraftLogitsCache(
++            self.max_num_reqs,
++            self.num_speculative_steps,
++            vocab_size,
++            dtype=torch.bfloat16,
++            fill=BF16_DRAFT_LOGITS_FILL,
++            device=self.device,
++        )
+ 
+     def _generate_draft(
+         self,
+diff -ru -x * /private/tmp/claude-501/s/606897311448/scratchpad/glm54_engine/vllm/vllm/v1/worker/gpu/spec_decode/dspark/utils.py /Users/clawdbot/.openclaw/workspace/research/glm54_int4int8_1223/engine/image_src/vllm/v1/worker/gpu/spec_decode/dspark/utils.py
+--- /private/tmp/claude-501/s/606897311448/scratchpad/glm54_engine/vllm/vllm/v1/worker/gpu/spec_decode/dspark/utils.py	2026-12-23 11:52:01
++++ /Users/clawdbot/.openclaw/workspace/research/glm54_int4int8_1223/engine/image_src/vllm/v1/worker/gpu/spec_decode/dspark/utils.py	2026-12-22 23:29:29
+@@ -8,6 +8,7 @@
+ from vllm.model_executor.model_loader.utils import get_draft_load_config
+ from vllm.v1.attention.backends.registry import AttentionBackendEnum
+ from vllm.v1.worker.gpu.spec_decode.dspark.config import dspark_draft_supports_eplb
++from vllm.v1.worker.gpu.spec_decode.utils import draft_dbo_schedule
+ 
+ logger = init_logger(__name__)
+ 
+@@ -54,11 +55,13 @@
+             "speculative_config.draft_enable_eplb."
+         )
+ 
++    dbo_schedule = draft_dbo_schedule(parallel_config, tensor_parallel_size)
+     if enable_draft_eplb:
+         return replace(
+             parallel_config,
+             pipeline_parallel_size=1,
+             tensor_parallel_size=tensor_parallel_size,
++            dbo_schedule=dbo_schedule,
+             enable_elastic_ep=False,
+         )
+ 
+@@ -66,6 +69,7 @@
+         parallel_config,
+         pipeline_parallel_size=1,
+         tensor_parallel_size=tensor_parallel_size,
++        dbo_schedule=dbo_schedule,
+         enable_eplb=False,
+         eplb_config=replace(
+             parallel_config.eplb_config,
+diff -ru -x * /private/tmp/claude-501/s/606897311448/scratchpad/glm54_engine/vllm/vllm/v1/worker/gpu/spec_decode/utils.py /Users/clawdbot/.openclaw/workspace/research/glm54_int4int8_1223/engine/image_src/vllm/v1/worker/gpu/spec_decode/utils.py
+--- /private/tmp/claude-501/s/606897311448/scratchpad/glm54_engine/vllm/vllm/v1/worker/gpu/spec_decode/utils.py	2026-12-23 11:51:50
++++ /Users/clawdbot/.openclaw/workspace/research/glm54_int4int8_1223/engine/image_src/vllm/v1/worker/gpu/spec_decode/utils.py	2026-12-22 23:29:29
+@@ -2,6 +2,7 @@
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ from collections.abc import Iterable
+ from dataclasses import dataclass
++from typing import TYPE_CHECKING
+ 
+ import numpy as np
+ import torch
+@@ -11,7 +12,11 @@
+ from vllm.v1.worker.gpu.async_utils import async_copy_to_np, new_d2h_stream, stream
+ from vllm.v1.worker.gpu.input_batch import InputBatch
+ 
++if TYPE_CHECKING:
++    from vllm.config import ParallelConfig
++    from vllm.config.parallel import DBOSchedule
+ 
++
+ def max_num_tokens_after_draft_slots(
+     max_num_tokens: int, num_reqs: int, max_num_new_slots_per_req: int
+ ) -> int:
+@@ -126,6 +131,22 @@
+                 draft_token_ids.append(ids.tolist())
+ 
+         return DraftTokenIds(out_req_ids, draft_token_ids)
++
++
++def draft_dbo_schedule(
++    parallel_config: "ParallelConfig", draft_tensor_parallel_size: int
++) -> "DBOSchedule | None":
++    """`dbo_schedule` for a draft parallel config copied from the target's.
++
++    The target's schedule describes the target's topology: under pure TP it is
++    `all-reduce-overlap`, filled in even with DBO off, and `ParallelConfig`
++    rejects that below TP 2. At another TP size the draft gets None, which
++    `ParallelConfig` resolves for the draft's own topology. The draft forward
++    is never microbatched, so the draft's value only has to validate.
++    """
++    if draft_tensor_parallel_size != parallel_config.tensor_parallel_size:
++        return None
++    return parallel_config.dbo_schedule
+ 
+ 
+ def get_parallel_drafting_token_id(hf_config) -> int:
+diff -ru -x * /private/tmp/claude-501/s/606897311448/scratchpad/glm54_engine/vllm/vllm/v1/worker/worker_base.py /Users/clawdbot/.openclaw/workspace/research/glm54_int4int8_1223/engine/image_src/vllm/v1/worker/worker_base.py
+--- /private/tmp/claude-501/s/606897311448/scratchpad/glm54_engine/vllm/vllm/v1/worker/worker_base.py	2026-12-23 11:52:01
++++ /Users/clawdbot/.openclaw/workspace/research/glm54_int4int8_1223/engine/image_src/vllm/v1/worker/worker_base.py	2026-12-22 23:29:29
+@@ -8,7 +8,7 @@
+ import torch.nn as nn
+ 
+ import vllm.ir
+-from vllm.config import VllmConfig, set_current_vllm_config
++from vllm.config import VllmConfig, get_layers_from_vllm_config, set_current_vllm_config
+ from vllm.distributed.kv_transfer import (
+     get_kv_transfer_group,
+     has_kv_transfer_group,
+@@ -16,6 +16,7 @@
+ from vllm.distributed.kv_transfer.kv_connector.utils import get_current_attn_backends
+ from vllm.logger import init_logger
+ from vllm.lora.request import LoRARequest
++from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
+ from vllm.multimodal.cache import worker_receiver_cache_from_config
+ from vllm.tracing import instrument
+ from vllm.utils.import_utils import resolve_obj_by_qualname
+@@ -119,6 +120,18 @@
+         """Layout names every attention backend supports, most preferred first."""
+         backends = get_current_attn_backends(self.vllm_config)
+         return [layout.name for layout in get_supported_kv_cache_layouts(backends)]
++
++    def get_attn_backend_name(self) -> str | None:
++        """The attention backend selected for this worker's attention layers.
++
++        Models whose layers resolve to several backends report the first,
++        matching the KV connector convention. Attention-free models report
++        None rather than the no-layer fallback backend.
++        """
++        layers = get_layers_from_vllm_config(self.vllm_config, AttentionLayerBase)  # type: ignore[type-abstract]
++        if not layers:
++            return None
++        return get_current_attn_backends(self.vllm_config)[0].get_name()
+ 
+     def set_kv_cache_layout(
+         self, kv_cache_layout: str, cp_kv_cache_interleave_size: int
+Only in /private/tmp/claude-501/s/606897311448/scratchpad/glm54_engine/vllm/vllm/vllm_flash_attn: .gitkeep
+Only in /Users/clawdbot/.openclaw/workspace/research/glm54_int4int8_1223/engine/image_src/vllm/vllm_flash_attn: cute
+Only in /Users/clawdbot/.openclaw/workspace/research/glm54_int4int8_1223/engine/image_src/vllm/vllm_flash_attn: layers
+Only in /Users/clawdbot/.openclaw/workspace/research/glm54_int4int8_1223/engine/image_src/vllm/vllm_flash_attn: ops

@@ -1,0 +1,10 @@
+vllm/fs_io_C.abi3.so no fatbin
+vllm/_C_stable_libtorch.abi3.so {'elf': '75x63 80x71 86x56 89x57 90x92 100x84 103x1 110x76 120x72', 'ptx': '80x14 89x1 90x6'}
+vllm/_deepselect_C.abi3.so {'elf': '100x78'}
+vllm/_flashkda_C.abi3.so {'elf': '90x1 100x1 120x1'}
+vllm/_flashmla_C.abi3.so {'elf': '90x53 100x53'}
+vllm/_flashmla_extension_C.abi3.so {'elf': '90x2 100x2'}
+vllm/_moe_C_stable_libtorch.abi3.so {'elf': '75x24 80x29 86x18 89x18 90x18 100x18 110x18 120x18', 'ptx': '80x11'}
+vllm/vllm_flash_attn/_vllm_fa2_C.abi3.so {'elf': '80x76', 'ptx': '80x76'}
+vllm/vllm_flash_attn/_vllm_fa3_C.abi3.so {'elf': '90x192'}
+vllm/third_party/deep_gemm/_C_extension.abi3.so no fatbin

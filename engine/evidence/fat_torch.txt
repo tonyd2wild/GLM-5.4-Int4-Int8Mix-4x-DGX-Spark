@@ -1,0 +1,6 @@
+tokenspeed_triton/_C/libtriton.so no fatbin
+tokenspeed_triton/backends/amd/lib/libtriton_amd_codegen.so no fatbin
+torch/lib/libc10_cuda.so no fatbin
+torch/lib/libtorch_cuda.so {'elf': '80x475 90x479 100x534 103x59 110x534 120x476 121x1'}
+torch/lib/libtorch_cuda_linalg.so no fatbin
+torchvision/_C_stable.so {'elf': '80x7 90x7 100x7 110x7 120x7', 'ptx': '120x7'}

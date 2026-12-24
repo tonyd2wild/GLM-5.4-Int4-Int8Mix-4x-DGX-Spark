@@ -1,0 +1,19 @@
+--- a/vllm/models/glm_loop/nvidia/attention.py
++++ b/vllm/models/glm_loop/nvidia/attention.py
+@@ -361,6 +361,8 @@
+         and x.dtype == torch.bfloat16
+         and x.is_contiguous()
+         and current_platform.has_device_capability(90)
++        # CuteDSL kernel, tuned and tested for SM90 / SM100 only.
++        and not current_platform.is_device_capability_family(120)
+         and not envs.VLLM_BATCH_INVARIANT
+     ):
+         from vllm.model_executor.kernels.linear.cute_dsl.ll_bf16 import ll_bf16_gemm
+@@ -1789,6 +1791,7 @@
+         # At two tokens the per-head GEMV is slower than cuBLAS for W_UV.
+         if (
+             num_actual == 1
++            and not current_platform.is_device_capability_family(120)
+             and self._head_weights()
+             and gemv.head_matmul_supported(x, w_uv)
+         ):

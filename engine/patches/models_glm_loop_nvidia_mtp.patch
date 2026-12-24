@@ -1,0 +1,16 @@
+--- a/vllm/models/glm_loop/nvidia/mtp.py
++++ b/vllm/models/glm_loop/nvidia/mtp.py
+@@ -227,6 +227,13 @@
+ 
+ class GlmLoopMTP(DeepseekV32MTP, GlmLoopTextMRoPE):
+     model_cls = GlmLoopMultiTokenPredictor
++    # The loader copies this into the draft's own quant config. Without it a
++    # compressed-tensors draft builds its fused projections unquantized and the
++    # packed checkpoint tensors have no parameter to load into.
++    packed_modules_mapping = {
++        "gate_up_proj": ["gate_proj", "up_proj"],
++        "fused_qkv_a_proj": ["q_a_proj", "kv_a_proj_with_mqa"],
++    }
+ 
+     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
+         speculative_config = vllm_config.speculative_config

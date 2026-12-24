@@ -1,0 +1,38 @@
+--- a/vllm/model_executor/layers/indexer_topk.py
++++ b/vllm/model_executor/layers/indexer_topk.py
+@@ -284,6 +284,13 @@
+             and not current_platform.is_device_capability_family(110)
+             and not current_platform.is_device_capability_family(120)
+         )
++        # persistent_topk asks for more thread blocks per row than GB10's 48 SMs
++        # at wide logits, and its fallback for 128 KB of shared memory (SM12x
++        # has 99 KB). top_k_per_row_decode is exact there, and was faster in
++        # every case measured on GB10.
++        self._persistent_capable = not (
++            self._is_cuda and current_platform.is_device_capability_family(120)
++        )
+         self._is_rocm = current_platform.is_rocm()
+         self._aiter_enabled = False
+         self._aiter_capable = False
+@@ -308,6 +315,8 @@
+         elif self._backend == "persistent":
+             if not (self._is_cuda or self._is_rocm):
+                 failures.append("requires a CUDA or ROCm platform")
++            if not self._persistent_capable:
++                failures.append("does not fit SM12x; use 'per_row' or 'auto'")
+             if topk_tokens not in (512, 1024, 2048):
+                 failures.append(
+                     f"topk_tokens must be in (512, 1024, 2048), got {topk_tokens}"
+@@ -412,7 +421,11 @@
+         """
+         if not self._cooperative_constraints(logits, topk_tokens, num_rows):
+             return "cooperative"
+-        if self._is_cuda and topk_tokens in (512, 1024, 2048):
++        if (
++            self._is_cuda
++            and self._persistent_capable
++            and topk_tokens in (512, 1024, 2048)
++        ):
+             return "persistent"
+         return "per_row"
+ 
